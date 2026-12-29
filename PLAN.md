@@ -45,10 +45,11 @@ the live product page before claiming parity.
 | Firewall | Windows Firewall rules | 2 |
 | Block before a file runs | Kernel minifilter | 3 (needs MS signing) |
 | Ransomware rollback | Shadow-copy restore | 3 |
-| VPN, password manager, optimizer | Separate modules | 4 |
+| VPN | Done: WireGuard, drives the official client | 4 |
+| Password manager, optimizer | Separate modules, not built | 4 |
 
 Phase 1 is built and committed: ransomware canaries, script/fileless detection, and the self-protection service.
-Phase 2 adds warnings from the ShadowWhisperer Malware domain list and inbound and outbound Windows Firewall rules. AMSI is optional and needs more work.
+Phase 2 adds warnings from the ShadowWhisperer Malware domain list and inbound and outbound Windows Firewall rules. A WireGuard VPN (import, connect, disconnect, status) is added on top, driving the official WireGuard for Windows client. AMSI is optional and needs more work.
 
 ## When it is fair to remove Bitdefender
 

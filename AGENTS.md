@@ -1,7 +1,7 @@
 # Holdfast
 
 ## Current State
-Phase 2 adds offline web warnings and Windows Firewall blocks for flagged programs.
+Phase 2 adds offline web warnings and Windows Firewall blocks for flagged programs. A WireGuard VPN (import, connect, disconnect, status) drives the official WireGuard for Windows client.
 MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. Stages and limits are in PLAN.md.
 No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
 
@@ -13,6 +13,8 @@ No license file yet: the owner has to choose one before publishing. Nothing is p
 - Command lines in events.jsonl are redacted by the word before a secret, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) still leaks.
 - The service and the per-user guard can double-log or double-alert the same threat.
 - A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
+- The VPN needs the official WireGuard for Windows installed separately; it is not bundled. No live tunnel, UAC step, or import into Program Files has been tested. There is no server picker and no VPN button in the window. Holdfast brings no VPN servers, so the user supplies a config from a provider or their own server.
+- The stored VPN config is protected by folder permissions, not encrypted, and `uninstall-service` leaves it and any active tunnel in place; delete `Program Files\Holdfast\vpn` by hand.
 
 ## Commands
 - `cargo test`, `cargo build --release`
