@@ -1,15 +1,22 @@
 //! The few Windows calls the standard library does not cover.
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::WinTrust::*;
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
 
-fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
@@ -79,6 +86,18 @@ impl Process {
         let ok = unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut len) };
         (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
     }
+    /// How long ago the process started.
+    pub fn age(&self) -> Option<Duration> {
+        let [mut created, mut exited, mut kernel, mut user, mut now] = [FILETIME::default(); 5];
+        // SAFETY: every pointer refers to a local that outlives both calls.
+        let ok = unsafe {
+            GetSystemTimeAsFileTime(&mut now);
+            GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user)
+        };
+        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        // Windows counts in steps of 100 nanoseconds.
+        (ok != 0).then(|| Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100))
+    }
     /// Stops the process and waits briefly so its file is released.
     pub fn kill(&self) -> bool {
         unsafe { TerminateProcess(self.0, 1) != 0 && WaitForSingleObject(self.0, 3000) == 0 }
@@ -134,7 +153,63 @@ pub fn windows_dir() -> PathBuf {
     std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from)
 }
 
+/// Asks Windows itself. A user can change environment variables, which must not steer an administrator's copy.
+pub fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
+    let mut path = std::ptr::null_mut();
+    // SAFETY: on success Windows returns a string that ends in zero, which is copied and then freed.
+    unsafe {
+        let result = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path);
+        let found = (result == 0).then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path as _);
+        found.ok_or_else(|| io::Error::from_raw_os_error(result))
+    }
+}
+
+/// Deletes the file that is open, whatever its path leads to by now. The file must be open with DELETE access.
+pub fn delete_open(file: &File) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_FLAG_DELETE
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    let new = FILE_DISPOSITION_INFO_EX { Flags: flags };
+    // Drives without NTFS, such as USB sticks, only know the older request.
+    let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let h = file.as_raw_handle();
+    // SAFETY: each structure matches the class and size given with it.
+    let ok = unsafe {
+        SetFileInformationByHandle(h, FileDispositionInfoEx, &new as *const _ as _, size_of_val(&new) as u32) != 0
+            || SetFileInformationByHandle(h, FileDispositionInfo, &old as *const _ as _, size_of_val(&old) as u32) != 0
+    };
+    if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 pub fn starts_with_ignore_case(path: &Path, base: &Path) -> bool {
     let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     lower(path).starts_with(lower(base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    #[test]
+    fn deleting_an_open_file_spares_whatever_took_its_place() {
+        let root = std::env::temp_dir().join(format!("holdfast-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (path, moved) = (root.join("a.bin"), root.join("b.bin"));
+        std::fs::write(&path, "threat").unwrap();
+        let mut perms = path.metadata().unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let open = File::options().access_mode(FILE_GENERIC_READ | DELETE).open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, "important").unwrap();
+        delete_open(&open).unwrap();
+        drop(open);
+        assert!(!moved.exists(), "read-only files go too");
+        assert_eq!(std::fs::read(&path).unwrap(), b"important");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

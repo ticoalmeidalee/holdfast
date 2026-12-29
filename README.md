@@ -17,6 +17,11 @@ A quick scan covers files that arrived in the last 30 days, startup items and ru
 and can take hours with ClamAV, which needs many seconds for some documents and installers. Later folder and quick scans skip
 files that have not changed. Files over 128 MB are only compared with known hashes, and the results say so.
 
+For stronger protection run `holdfast install-service`. It copies Holdfast to `Program Files` and also runs the guard as a
+Windows service, so malware without administrator rights cannot stop it. Windows asks for permission first. The service has
+its own quarantine and does not use ClamAV, and the window does not show it, so keep **Turn on** active too.
+`holdfast uninstall-service` removes it.
+
 Run `holdfast help` for the command line. In PowerShell add `| Out-Host` so it waits for the output.
 
 To check that it works: `holdfast test-file "%USERPROFILE%\Downloads\test.txt"`. The file should vanish into quarantine.

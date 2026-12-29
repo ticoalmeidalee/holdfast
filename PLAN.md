@@ -29,6 +29,26 @@ Holdfast is an original program. It contains no Bitdefender code, signatures or 
    This needs a company identity, an EV certificate, Microsoft driver signing and membership of the
    Microsoft Virus Initiative. Then independent testing (AV-TEST or AV-Comparatives) to prove the quality.
 
+## Bitdefender feature clone
+
+Goal: match the protection in Bitdefender's top plan, with original code and no Bitdefender
+assets. Feature set below is from Bitdefender's current Total Security / Premium offering; re-check
+the live product page before claiming parity.
+
+| Bitdefender feature | Holdfast | Phase |
+|---|---|---|
+| Real-time AV, on-demand scans, quarantine | Done | MVP |
+| Ransomware protection | Canary files + rapid-encryption stop | 1 |
+| Script and fileless blocking | Command-line scan of script hosts | 1 |
+| Cannot be turned off by malware | Windows service | 1 |
+| Web and phishing blocking | Domain blocklist | 2 |
+| Firewall | Windows Firewall rules | 2 |
+| Block before a file runs | Kernel minifilter | 3 (needs MS signing) |
+| Ransomware rollback | Shadow-copy restore | 3 |
+| VPN, password manager, optimizer | Separate modules | 4 |
+
+Phase 1 is being built now: ransomware protection, script detection, and the service.
+
 ## When it is fair to remove Bitdefender
 
 Removing it now is reasonable only if Microsoft Defender takes over as the main antivirus, with Holdfast beside it.

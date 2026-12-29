@@ -5,6 +5,7 @@ mod engine;
 mod guard;
 mod quarantine;
 mod scan;
+mod service;
 mod store;
 mod ui;
 mod update;
@@ -29,6 +30,8 @@ const HELP: &str = "Holdfast antivirus
   holdfast restore <id>         put a quarantined file back and trust it
   holdfast test-file <path>     write a harmless file that Holdfast treats as a threat
   holdfast guard                run background protection until stopped
+  holdfast install-service      run protection as a Windows service that only an administrator can stop
+  holdfast uninstall-service    remove that service
 
 Exit codes: 0 clean, 1 threats found, 2 error";
 
@@ -52,6 +55,9 @@ fn main() -> ExitCode {
             }
             report(result)
         }
+        "install-service" | "uninstall-service" => report(service::command(&args[0], rest).map(|s| println!("{s}"))),
+        // Started by Windows only, so it is not in the help.
+        "service" => report(service::run()),
         "add-hashes" if rest.len() == 1 => report((|| {
             let text = std::fs::read_to_string(&rest[0]).map_err(|e| e.to_string())?;
             let new = store::parse_hashes(&text);

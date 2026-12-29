@@ -1,12 +1,14 @@
 //! Moves threats out of harm's way, reversibly. One vault file holds a JSON header line and the scrambled content.
 use crate::engine::Finding;
 use crate::store::{self, Hash};
+use crate::win;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Item {
@@ -32,7 +34,10 @@ fn scramble(data: &mut [u8]) {
 pub fn add(f: &Finding) -> io::Result<()> {
     // Readers and deletion are allowed but writers are not, so what is stored is exactly what is removed.
     const SHARE_READ_DELETE: u32 = 1 | 4;
-    let mut held = OpenOptions::new().read(true).share_mode(SHARE_READ_DELETE).open(&f.path)?;
+    let mut held = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(SHARE_READ_DELETE)
+        .open(&f.path)?;
     let mut data = Vec::new();
     held.read_to_end(&mut data)?;
     if Hash::from(Sha256::digest(&data)) != f.sha256 {
@@ -48,16 +53,8 @@ pub fn add(f: &Finding) -> io::Result<()> {
     let name = Sha256::digest(f.path.to_string_lossy().as_bytes());
     let dest = dir().join(format!("{time}-{}-{}.vault", &store::hex(&f.sha256)[..12], &store::hex(&name)[..8]));
     store::write_atomic(&dest, &vault)?;
-    let remove = || {
-        let mut perms = fs::metadata(&f.path)?.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)] // Windows only: clears the read-only flag
-            perms.set_readonly(false);
-            fs::set_permissions(&f.path, perms)?;
-        }
-        fs::remove_file(&f.path)
-    };
-    if let Err(e) = remove() {
+    // Not by path: a swapped folder link could point the service, which may delete anything, at another file.
+    if let Err(e) = win::delete_open(&held) {
         let _ = fs::remove_file(&dest);
         return Err(io::Error::new(e.kind(), format!("could not remove the file: {e}")));
     }

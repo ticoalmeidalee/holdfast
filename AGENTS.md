@@ -16,4 +16,7 @@ No license file yet: the owner has to choose one before publishing.
   app update package (Fathom) matched a rule during testing, so keep it that way.
 - ClamAV must unpack into its own temp folder. In the Windows one, the guard scans everything ClamAV unpacks.
 - Timing scans while a build runs, or after killing a scan, gives wrong numbers: ClamAV keeps working through its backlog.
+- The service runs as SYSTEM. Its .exe must stay in Program Files and its data in SYSTEM's own profile: a normal user who can
+  write the first gains full control, and one who can read the second can lock `guard.lock` and keep the guard from starting.
+- Delete threats through the open handle (`win::delete_open`), never by path: the service could be tricked into deleting other files.
 - "Incomplete" must never be shown as clean.

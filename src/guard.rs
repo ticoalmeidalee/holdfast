@@ -9,7 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+// Declared here because only the guard uses it.
+#[path = "ransom.rs"]
+mod ransom;
+
 const SHARING_VIOLATION: i32 = 32;
+/// Ransomware usually starts encrypting soon after launch.
+const RECENT_START: Duration = Duration::from_secs(600);
 
 type Shared = Arc<RwLock<Arc<Engine>>>;
 
@@ -101,9 +107,13 @@ pub fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).map_err(|e| e.to_string())?;
     let mut watched = 0;
+    let mut canaries = Vec::new();
     for root in watch_roots() {
         match watcher.watch(&root, RecursiveMode::Recursive) {
-            Ok(()) => watched += 1,
+            Ok(()) => {
+                watched += 1;
+                canaries.extend(ransom::plant(&root));
+            }
             Err(e) => store::log_event("warning", format!("Cannot watch {}: {e}", root.display())),
         }
     }
@@ -116,7 +126,7 @@ pub fn run() -> Result<(), String> {
     std::thread::spawn(move || watch_processes(&shared));
     let shared = engine.clone();
     std::thread::spawn(move || keep_updated(&shared));
-    watch_files(&engine, &rx);
+    watch_files(&engine, &rx, canaries);
     clam::stop();
     store::log_event("info", "Protection is off");
     Ok(())
@@ -208,10 +218,11 @@ struct Pending {
     tries: u32,
 }
 
-fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event>>) {
+fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event>>, canaries: Vec<PathBuf>) {
     const SETTLE: Duration = Duration::from_millis(300);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().expect("guard threads");
     let own = store::data_dir();
+    let canaries = Arc::new(Mutex::new(canaries));
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
     let (retry_tx, retry_rx) = mpsc::channel();
     while !stop_path().exists() {
@@ -225,6 +236,10 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
                         let landing = scan::quick_targets().into_iter().filter(|p| may_stop(p));
                         for f in landing.flat_map(|t| walkdir::WalkDir::new(t).max_depth(scan::QUICK_DEPTH).into_iter().flatten()) {
                             pending.entry(f.into_path()).or_insert(Pending { due: Instant::now(), tries: 0 });
+                        }
+                        // Mass encryption causes this overload. A missing decoy may just have been deleted by the user.
+                        for f in canaries.lock().unwrap().iter().filter(|c| c.exists()) {
+                            pending.entry(f.clone()).or_insert(Pending { due: Instant::now(), tries: 0 });
                         }
                     }
                     if matches!(e.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any) {
@@ -245,9 +260,10 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
         let due: Vec<_> = pending.extract_if(|_, p| p.due <= now).collect();
         // Each file is its own job, so one slow document cannot hold up the next threat.
         for (path, p) in due {
-            let (engine, retry) = (current(engine), retry_tx.clone());
+            let (engine, retry, canaries) = (current(engine), retry_tx.clone(), canaries.clone());
             pool.spawn(move || {
-                let Some(busy) = check_file(&engine, &mut engine.scanner(), &path) else { return };
+                let busy = check_canary(&canaries, &path).or_else(|| check_file(&engine, &mut engine.scanner(), &path));
+                let Some(busy) = busy else { return };
                 if p.tries >= 20 {
                     store::log_event("warning", format!("Could not check {}: {busy}", path.display()));
                     return;
@@ -257,6 +273,81 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
             });
         }
     }
+}
+
+/// Raises the alarm when a decoy was changed. Returns the error when it is locked, so it can be tried again.
+fn check_canary(canaries: &Mutex<Vec<PathBuf>>, path: &Path) -> Option<std::io::Error> {
+    // The name check keeps ordinary files from waiting on the lock.
+    if !ransom::is_canary(path) {
+        return None;
+    }
+    // Held during the response, so decoys changed together lead to one response.
+    let mut canaries = canaries.lock().unwrap();
+    if !canaries.iter().any(|c| c == path) {
+        return None;
+    }
+    match ransom::is_tampered(path) {
+        Ok(false) => return None,
+        Ok(true) => stop_ransomware(path),
+        Err(e) => return (e.raw_os_error() == Some(SHARING_VIOLATION)).then_some(e),
+    }
+    // Every decoy changed so far belongs to this alarm. The untouched ones stay armed.
+    canaries.retain(|c| !ransom::is_tampered(c).unwrap_or(false));
+    None
+}
+
+/// Windows does not tell who wrote a file without a driver, so the culprit is a guess. It is stopped only
+/// when a single program fits, because stopping the wrong one could lose the user's work.
+fn stop_ransomware(canary: &Path) {
+    let changed = format!("Possible ransomware: decoy file {} was changed", canary.display());
+    let suspects = recent_unknown_programs();
+    let Some(path) = only_program(suspects.iter().map(|(_, path)| path.as_path())) else {
+        let mut names: Vec<_> = suspects.iter().map(|(_, path)| path.display().to_string()).collect();
+        names.sort();
+        names.dedup();
+        let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+        store::log_event("warning", format!("{changed}. Nothing was stopped: no single program fits (candidates: {names})"));
+        notify_user("Possible ransomware", "A decoy file was changed. Holdfast could not tell which program did it. Disconnect from the network and check your files.");
+        return;
+    };
+    let guess = format!("{} (best guess: the only unsigned program started in the last 10 minutes)", path.display());
+    // Every copy is tried, even after one fails.
+    let failed = suspects.iter().filter(|(process, _)| !process.kill()).count();
+    if failed == 0 {
+        store::log_event("blocked", format!("{changed}. Stopped {guess}"));
+        notify_user("Possible ransomware stopped", &format!("A decoy file was changed. Holdfast stopped {}. Check your files.", path.display()));
+    } else {
+        store::log_event("warning", format!("{changed}. Could not stop {guess}"));
+        notify_user("Possible ransomware still running", &format!("A decoy file was changed. Holdfast could not stop {}.", path.display()));
+    }
+}
+
+/// `is_risky` accepts every .exe, so signed programs, Windows and Holdfast itself are ruled out as well.
+fn recent_unknown_programs() -> Vec<(win::Process, PathBuf)> {
+    let (own, windows) = (store::data_dir(), win::windows_dir());
+    let me = std::env::current_exe().and_then(fs::read).ok();
+    let fits = |process: &win::Process, path: &Path| {
+        process.age().is_some_and(|age| age < RECENT_START)
+            && may_stop(path)
+            && engine::is_risky(path, &[])
+            && ![&own, &windows].iter().any(|dir| win::starts_with_ignore_case(path, dir))
+            && !win::is_signed(path)
+            // The window may run from another copy than the guard.
+            && fs::read(path).ok() != me
+    };
+    let ids = win::process_ids().into_iter().filter(|&p| p != std::process::id());
+    let open = ids.filter_map(|pid| {
+        let process = win::Process::open(pid)?;
+        let path = process.path()?;
+        Some((process, path))
+    });
+    open.filter(|(process, path)| fits(process, path)).collect()
+}
+
+/// The program all suspects are copies of, or nothing when there are none or several.
+fn only_program<'a>(mut paths: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
+    let first = paths.next()?;
+    paths.all(|p| p == first).then_some(first)
 }
 
 /// Returns the error when another program has the file locked, so it can be tried again.
@@ -309,5 +400,17 @@ fn check_process(engine: &Engine, process: &win::Process, clean: &Mutex<HashSet<
         verdict => {
             respond(&path, verdict, Some(process));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nothing_is_stopped_unless_one_program_fits() {
+        let (a, b) = (Path::new("a.exe"), Path::new("b.exe"));
+        assert_eq!(only_program([a, a].into_iter()), Some(a));
+        assert_eq!(only_program([a, b].into_iter()), None);
+        assert_eq!(only_program([].into_iter()), None);
     }
 }
