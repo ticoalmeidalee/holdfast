@@ -38,16 +38,17 @@ the live product page before claiming parity.
 | Bitdefender feature | Holdfast | Phase |
 |---|---|---|
 | Real-time AV, on-demand scans, quarantine | Done | MVP |
-| Ransomware protection | Canary files + rapid-encryption stop | 1 |
-| Script and fileless blocking | Command-line scan of script hosts | 1 |
-| Cannot be turned off by malware | Windows service | 1 |
+| Ransomware protection | Done: canary files + rapid-encryption stop | 1 |
+| Script and fileless blocking | Done: command-line scan of script hosts | 1 |
+| Cannot be turned off by malware | Done: Windows service | 1 |
 | Web and phishing blocking | Domain blocklist | 2 |
 | Firewall | Windows Firewall rules | 2 |
 | Block before a file runs | Kernel minifilter | 3 (needs MS signing) |
 | Ransomware rollback | Shadow-copy restore | 3 |
 | VPN, password manager, optimizer | Separate modules | 4 |
 
-Phase 1 is being built now: ransomware protection, script detection, and the service.
+Phase 1 is built and committed: ransomware canaries, script/fileless detection, and the self-protection service.
+Phase 2 next: web/phishing domain blocklist and firewall rules. AMSI is optional and needs more work.
 
 ## When it is fair to remove Bitdefender
 

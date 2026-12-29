@@ -1,8 +1,16 @@
 # Holdfast
 
 ## Current State
-MVP built: scanner, guard, quarantine, updates, optional ClamAV, window and CLI. Stages and limits are in PLAN.md.
-No license file yet: the owner has to choose one before publishing.
+Phase 1 built and committed: ransomware canaries, script/fileless command-line detection, and a self-protection Windows service.
+MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 24 tests pass, clean build. Stages and limits are in PLAN.md.
+No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
+
+## Known gaps (deferred, not fixed)
+- The service plants ransomware canaries in the C:\Users root, which is useless; they must go inside each user profile.
+- The service's overload re-check does not watch users' Downloads/Desktop folders.
+- Script detection stores the first 300 chars of a command line in events.jsonl, which can leak a typed password.
+- The service and the per-user guard can double-log or double-alert the same threat.
+- A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
 
 ## Commands
 - `cargo test`, `cargo build --release`
