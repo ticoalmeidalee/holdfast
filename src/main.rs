@@ -10,6 +10,7 @@ mod service;
 mod store;
 mod ui;
 mod update;
+mod vpn;
 mod web;
 mod win;
 
@@ -34,6 +35,10 @@ const HELP: &str = "Holdfast antivirus
   holdfast guard                run background protection until stopped
   holdfast install-service      run protection as a Windows service that only an administrator can stop
   holdfast uninstall-service    remove that service
+  holdfast vpn import <file>    set up the VPN from a WireGuard configuration file
+  holdfast vpn connect          turn the VPN on (needs WireGuard for Windows)
+  holdfast vpn disconnect       turn the VPN off
+  holdfast vpn status           show whether the VPN is on
 
 Exit codes: 0 clean, 1 threats found, 2 error";
 
@@ -58,6 +63,7 @@ fn main() -> ExitCode {
             report(result)
         }
         "install-service" | "uninstall-service" => report(service::command(&args[0], rest).map(|s| println!("{s}"))),
+        "vpn" => report(vpn::command(rest).map(|s| println!("{s}"))),
         // Started by Windows only, so it is not in the help.
         "service" => report(service::run()),
         "add-hashes" if rest.len() == 1 => report((|| {
