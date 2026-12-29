@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
 
 // Declared here because only the guard uses it.
 #[path = "ransom.rs"]
@@ -110,11 +111,13 @@ pub fn run() -> Result<(), String> {
     let mut watcher = notify::recommended_watcher(tx).map_err(|e| e.to_string())?;
     let mut watched = 0;
     let mut canaries = Vec::new();
+    let profiles = win::known_folder(&FOLDERID_UserProfiles).ok();
     for root in watch_roots() {
         match watcher.watch(&root, RecursiveMode::Recursive) {
             Ok(()) => {
                 watched += 1;
-                canaries.extend(ransom::plant(&root));
+                let folders = ransom::folders(&root, profiles.as_ref() == Some(&root));
+                canaries.extend(folders.iter().flat_map(|f| ransom::plant(f)));
             }
             Err(e) => store::log_event("warning", format!("Cannot watch {}: {e}", root.display())),
         }

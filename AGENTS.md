@@ -2,11 +2,11 @@
 
 ## Current State
 Phase 1 built and committed: ransomware canaries, script/fileless command-line detection, and a self-protection Windows service.
-MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 24 tests pass, clean build. Stages and limits are in PLAN.md.
+MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 25 tests pass, clean build. Stages and limits are in PLAN.md.
 No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
 
 ## Known gaps (deferred, not fixed)
-- The service plants ransomware canaries in the C:\Users root, which is useless; they must go inside each user profile.
+- Canaries are planted once at startup, so a user added later gets none until the next start.
 - The service's overload re-check does not watch users' Downloads/Desktop folders.
 - Script detection stores the first 300 chars of a command line in events.jsonl, which can leak a typed password.
 - The service and the per-user guard can double-log or double-alert the same threat.
@@ -18,6 +18,7 @@ No license file yet: the owner has to choose one before publishing. Nothing is p
 
 ## Traps
 - Test the guard only with a debug build plus `HOLDFAST_DATA` and `HOLDFAST_WATCH`. Without them it acts on real files and processes.
+  Canaries go only into Documents, Desktop and Downloads, so create one of those inside the `HOLDFAST_WATCH` folder.
 - `HOLDFAST_WATCH` exists only in debug builds, so it cannot be used to blind an installed copy.
 - Never write the whole EICAR string or test marker in source: other scanners (and Holdfast) will quarantine it.
 - Rule matches are treated as less certain than hashes or ClamAV: signed files and archive contents only get a warning. A real
