@@ -2,6 +2,7 @@
 //! Holdfast: an original open source antivirus for Windows.
 mod clam;
 mod engine;
+mod firewall;
 mod guard;
 mod quarantine;
 mod scan;
@@ -9,6 +10,7 @@ mod service;
 mod store;
 mod ui;
 mod update;
+mod web;
 mod win;
 
 use engine::{Engine, Level};

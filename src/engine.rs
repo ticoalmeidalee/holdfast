@@ -62,6 +62,7 @@ pub enum Verdict {
 }
 
 pub struct Engine {
+    pub domains: crate::web::Domains,
     rules: Rules,
     bad: HashSet<Hash>,
     allowed: HashSet<Hash>,
@@ -95,7 +96,7 @@ fn stamp(path: &Path) -> (u64, u64) {
 
 pub fn definitions_version() -> u64 {
     let dir = store::data_dir();
-    let files = [rules_path(), dir.join("bad-hashes.txt"), dir.join("allowed.txt")];
+    let files = [rules_path(), crate::web::path(), dir.join("bad-hashes.txt"), dir.join("allowed.txt")];
     let mut h = Sha256::new();
     for p in files.into_iter().chain(clam::database_files()) {
         let (len, time) = stamp(&p);
@@ -112,6 +113,7 @@ impl Engine {
         let rules = rules.unwrap_or_else(|| compile("").0);
         let use_clam = clam::is_ready();
         Self {
+            domains: crate::web::Domains::load(),
             rule_count: rules.iter().len(),
             rules,
             bad: store::load_hashes("bad-hashes.txt"),
@@ -160,6 +162,15 @@ impl Engine {
         let mut incomplete = None;
         let mut budget = Budget { bytes: MAX_UNPACKED, entries: MAX_ENTRIES };
         let mut hit = self.scan_bytes(scanner, &data, sha, 0, &mut budget, &mut incomplete);
+        if hit.is_none()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && ["ps1", "psm1", "cmd", "bat", "vbs", "js", "wsf", "hta", "url", "html", "htm", "py", "eml"]
+                .contains(&ext.to_ascii_lowercase().as_str())
+            && let Ok(text) = std::str::from_utf8(&data)
+            && let Some(domain) = self.domains.find(text)
+        {
+            hit = Some((format!("Listed web domain: {domain}"), Level::Suspicious, false));
+        }
         // Broad rules sometimes hit well-known signed software. Report those, don't remove them.
         if let Some((_, level @ Level::Malicious, by_rule)) = &mut hit
             && *by_rule
@@ -319,7 +330,7 @@ mod tests {
         let (rules, rejected) = compile(pack);
         assert_eq!(rejected, 1);
         let bad = HashSet::from([Sha256::digest(b"known bad").into()]);
-        Engine { rule_count: 3, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
+        Engine { domains: Default::default(), rule_count: 3, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
     }
     fn zip_of(name: &str, data: &[u8]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));

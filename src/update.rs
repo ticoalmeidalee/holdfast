@@ -7,20 +7,48 @@ const RULES_URL: &str = "https://github.com/YARAHQ/yara-forge/releases/latest/do
 const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 pub fn is_due() -> bool {
-    let age = engine::rules_path().metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    due(&engine::rules_path()) || due(&crate::web::path())
+}
+
+fn due(path: &std::path::Path) -> bool {
+    let age = path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
     age.is_none_or(|a| a > MAX_AGE)
 }
 
 pub fn run() -> Result<String, String> {
+    let web = match refresh_domains() {
+        Ok(()) => "web list updated".to_string(),
+        Err(e) => {
+            let message = format!("Web update failed, using cached list if available: {e}");
+            store::log_event("warning", &message);
+            message
+        }
+    };
+    let zip_bytes = download(RULES_URL, "104857600")?;
+    update_rules(zip_bytes).map(|summary| format!("{summary}, {web}"))
+}
+
+fn refresh_domains() -> Result<(), String> {
+    let bytes = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Malware", "8388608")?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    crate::web::Domains::parse(text)?;
+    store::write_atomic(&crate::web::path(), &bytes).map_err(|e| e.to_string())
+}
+
+fn download(url: &str, limit: &str) -> Result<Vec<u8>, String> {
     let out = win::hidden(win::system32("curl.exe"))
         .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "120"])
-        .arg(RULES_URL)
+        .args(["--max-filesize", limit, url])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!("the rules download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(out.stdout)).map_err(|e| e.to_string())?;
+    Ok(out.stdout)
+}
+
+fn update_rules(bytes: Vec<u8>) -> Result<String, String> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let name = zip.file_names().flatten().find(|n| n.ends_with(".yar")).ok_or("no rules in the download")?.into_owned();
     let mut source = String::new();
     let entry = zip.by_name(&name).map_err(|e| e.to_string())?;

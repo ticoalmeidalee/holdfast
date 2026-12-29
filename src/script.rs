@@ -42,6 +42,10 @@ struct PowerShell {
     stays_open: bool,
 }
 
+pub fn decoded(command: &str) -> Option<String> {
+    powershell(command).encoded
+}
+
 fn powershell(command: &str) -> PowerShell {
     let mut found = PowerShell::default();
     let mut args = arguments(command).into_iter().skip(1);
@@ -281,6 +285,7 @@ mod tests {
         assert_eq!(decode("ZABpAHIA").as_deref(), Some("dir"));
         let download = "it downloads something and runs it";
         let hidden = encode(&cradle());
+        assert_eq!(decoded(&format!("powershell -enc {hidden}")), Some(cradle()));
         let ps = |rest: &str| suspicious("powershell", &format!("powershell.exe {rest}"));
         assert!(ps(&format!("-nop -c \"{}\"", cradle())).contains(&download));
         assert!(ps(&format!("-c \"{}\"", cradle().replace("Down", "Do`wn").replace("IEX", "I`EX"))).contains(&download));

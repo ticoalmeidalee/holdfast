@@ -193,12 +193,17 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
         store::log_event("warning", format!("Suspicious, left in place: {path} ({})", f.threat));
         return None;
     }
+    let running = process.is_some_and(|p| p.path().as_ref() == Some(&f.path));
     if let Some(p) = process
         && !p.kill()
     {
         store::log_event("warning", format!("Could not stop {path}"));
     }
-    match quarantine::add(&f) {
+    let result = quarantine::add(&f);
+    if running || (result.is_ok() && f.path.extension().is_some_and(|e| ["exe", "com", "scr"].iter().any(|s| e.eq_ignore_ascii_case(s)))) {
+        crate::firewall::block(&f.path);
+    }
+    match result {
         Ok(()) => {
             store::log_event("blocked", format!("Quarantined {path} ({})", f.threat));
             notify_user("Threat blocked", &format!("{} was moved to quarantine.", f.path.display()));
@@ -318,6 +323,7 @@ fn stop_ransomware(canary: &Path) {
     let guess = format!("{} (best guess: the only unsigned program started in the last 10 minutes)", path.display());
     // Every copy is tried, even after one fails.
     let failed = suspects.iter().filter(|(process, _)| !process.kill()).count();
+    crate::firewall::block(path);
     if failed == 0 {
         store::log_event("blocked", format!("{changed}. Stopped {guess}"));
         notify_user("Possible ransomware stopped", &format!("A decoy file was changed. Holdfast stopped {}. Check your files.", path.display()));
@@ -431,7 +437,19 @@ fn check_once(engine: &Engine, path: &Path, memory: &Memory) -> Option<Verdict> 
 /// Looks at what a script host was told to run. The script has already started by now, so this limits the damage.
 fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: &Memory) {
     let Some(program) = process.path() else { return };
-    let Some(host) = script::host(&program) else { return };
+    let host = script::host(&program);
+    if may_stop(&program) {
+        let decoded = match host {
+            Some("powershell" | "pwsh") => script::decoded(command),
+            _ => None,
+        };
+        if let Some(domain) = engine.domains.find(command).or_else(|| engine.domains.find(decoded.as_deref()?)) {
+            let text = format!("{} started with a URL on the web blocklist ({domain}). Nothing was stopped.", program.display());
+            store::log_event("warning", &text);
+            notify_user("Suspicious URL", &text);
+        }
+    }
+    let Some(host) = host else { return };
     let running = script::running(host, command);
     for path in script::named(host, command).into_iter().filter(|p| p.is_file() && may_stop(p)) {
         let Some(verdict) = check_once(engine, &path, memory) else { continue };

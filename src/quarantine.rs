@@ -105,6 +105,7 @@ pub fn restore(item: &Item) -> io::Result<()> {
         let _ = fs::remove_file(&item.path);
         return Err(e);
     }
+    crate::firewall::remove(&item.path);
     fs::remove_file(vault)
 }
 

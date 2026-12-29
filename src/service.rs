@@ -28,9 +28,6 @@ pub fn command(name: &str, args: &[String]) -> Result<String, String> {
     if !args.is_empty() {
         return Err(format!("{name} takes no options"));
     }
-    if !install && !is_installed() {
-        return Ok("The Holdfast service is not installed, so there is nothing to remove.".into());
-    }
     let result = if is_admin() {
         work()
     } else {
@@ -59,7 +56,7 @@ fn explain(install: bool, e: &io::Error) -> String {
     }
 }
 
-fn is_admin() -> bool {
+pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
@@ -173,9 +170,13 @@ fn install_now() -> io::Result<()> {
 }
 
 fn uninstall_now() -> io::Result<()> {
+    if !is_installed() {
+        return crate::firewall::clear();
+    }
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = open(&manager, SERVICE_ALL_ACCESS)?;
     stop(&service)?;
+    crate::firewall::clear()?;
     check(unsafe { DeleteService(service.0) })?;
     // Fails when this very file is running. The caller tells the user what is left.
     let exe = installed_exe()?;

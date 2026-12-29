@@ -1,11 +1,13 @@
 # Holdfast
 
 ## Current State
-Phase 1 built and committed: ransomware canaries, script/fileless command-line detection, and a self-protection Windows service.
-MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 27 tests pass, clean build. Stages and limits are in PLAN.md.
+Phase 2 adds offline web warnings and Windows Firewall blocks for flagged programs.
+MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. Stages and limits are in PLAN.md.
 No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
 
 ## Known gaps (deferred, not fixed)
+- Web warnings cover visible HTTP(S) launch URLs and selected UTF-8 files. There is no browser or network interception.
+- Firewall changes need elevation and Windows PowerShell. Rules follow the executable path. Restore removes its rules and uninstall-service clears all Holdfast rules, including canary blocks. Live elevated firewall changes remain untested.
 - Canaries are planted once at startup, so a user added later gets none until the next start.
 - The service's overload re-check covers users' document folders, but not their Temp and Startup folders.
 - Command lines in events.jsonl are redacted by the word before a secret, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) still leaks.
