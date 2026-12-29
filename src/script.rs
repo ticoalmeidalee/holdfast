@@ -113,6 +113,92 @@ pub fn named(host: &str, command: &str) -> BTreeSet<PathBuf> {
     mentioned.chain(running(host, command)).collect()
 }
 
+/// The command line without its passwords and keys, for the activity log.
+/// shortcut: a secret is known by the word before it, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) stays.
+/// Leave command lines out of the log if that matters.
+pub fn redact(command: &str) -> String {
+    // Encoded text can be read back by anyone, so it goes too when there is a secret in it.
+    let is_base64 = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
+    let hides_secret = |word: &str| word.len() >= 16 && decode(word).is_some_and(|t| redact(&t) != t);
+    let decoded = command.split_inclusive(|c| !is_base64(c)).map(|part| {
+        let word = part.trim_end_matches(|c| !is_base64(c));
+        if hides_secret(word) { format!("{REDACTED}{}", &part[word.len()..]) } else { part.into() }
+    });
+    let text: Vec<char> = decoded.collect::<String>().chars().collect();
+
+    // Moves past every character that fits, starting at `i`.
+    let skip = |mut i: usize, fits: &dyn Fn(char) -> bool| {
+        while text.get(i).is_some_and(|&c| fits(c)) {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        let name = at;
+        at = skip(at, &|c| c.is_alphanumeric() || c == '_' || c == '-');
+        if at == name {
+            out.push(text[at]);
+            at += 1;
+            continue;
+        }
+        let word: String = text[name..at].iter().collect();
+        out.push_str(&word);
+        let mut expects_value = names_secret(&word);
+        while expects_value {
+            // The name itself may be quoted, as in "password": "x" or ["password"] = "x".
+            let closed = skip(at, &|c| "\\\"'])".contains(c));
+            let mut start = skip(closed, &|c| c.is_whitespace() || ":=(,".contains(c));
+            if start == closed || start == text.len() {
+                break; // Only part of a path or a longer word.
+            }
+            let escaped = text[start] == '\\' && matches!(text.get(start + 1), Some('"' | '\''));
+            start += escaped as usize;
+            let mut quote = Some(text[start]).filter(|c| "\"'".contains(*c));
+            start += quote.is_some() as usize;
+            // In "--password=a b" the quote opens before the name.
+            if quote.is_none() && closed == at && !text[closed..start].iter().any(|c| c.is_whitespace()) {
+                let before = text[..name].iter().rev().find(|c| **c != '/');
+                quote = before.copied().filter(|c| "\"'".contains(*c));
+            }
+            let mut end = start;
+            while end < text.len() {
+                match quote {
+                    None if text[end].is_whitespace() => break,
+                    Some(q) if text[end] == q && (text[end - 1] == '\\') == escaped => {
+                        if text.get(end + 1) != Some(&q) {
+                            break;
+                        }
+                        end += 1; // A doubled quote is part of the text.
+                    }
+                    _ => {}
+                }
+                end += 1;
+            }
+            // The backslash belongs to the closing quote.
+            end -= (escaped && end < text.len()) as usize;
+            out.extend(&text[at..start]);
+            out.push_str(REDACTED);
+            let value: String = text[start..end].iter().collect();
+            // An option or command stood where the secret should be, so the secret may still follow.
+            expects_value = quote.is_none() && (option(&value).is_some() || names_secret(&value));
+            at = end;
+        }
+    }
+    out
+}
+
+const REDACTED: &str = "[redacted]";
+
+fn names_secret(word: &str) -> bool {
+    const PARTS: &[&str] =
+        &["passw", "passphrase", "pwd", "secret", "token", "key", "credential", "securestring", "bearer"];
+    let word = word.to_lowercase();
+    // "pass" only as a whole word, because of -ExecutionPolicy Bypass.
+    word.trim_start_matches('-') == "pass" || PARTS.iter().any(|p| word.contains(p))
+}
+
 /// Why this command line looks like an attack that runs code without a file. Empty when it does not.
 pub fn suspicious(host: &str, command: &str) -> Vec<&'static str> {
     // Quotes are dropped because 'http' may be split up or quoted in the middle.
@@ -262,5 +348,28 @@ mod tests {
         assert_eq!(running("powershell", r"powershell -Command Get-FileHash -File C:\a.ps1"), None);
         assert_eq!(running("cmd", r"cmd /k C:\a.bat"), None);
         assert_eq!(running("cscript", r"cscript //nologo C:\a.vbs C:\b.vbs"), Some(r"C:\a.vbs".into()));
+    }
+
+    #[test]
+    fn secrets_are_left_out_of_the_log() {
+        for (command, wanted) in [
+            ("powershell -Command script.ps1 -Password hunter2 -x 1", "powershell -Command script.ps1 -Password [redacted] -x 1"),
+            ("a -PASSWORD:hunter2 --api-key=hunter2 b", "a -PASSWORD:[redacted] --api-key=[redacted] b"),
+            ("a /pass:hunter2 b", "a /pass:[redacted] b"),
+            ("a -Token \"hunter2 it's hunter2\" b", "a -Token \"[redacted]\" b"),
+            ("$pwd = 'hunter2''hunter2'; b", "$pwd = '[redacted]'; b"),
+            (r#"a "-x \"client_secret\": \"hunter2 hunter2\" b""#, r#"a "-x \"client_secret\": \"[redacted]\" b""#),
+            (r#"a "--password=hunter2 hunter2" b"#, r#"a "--password=[redacted]" b"#),
+            ("a -Password (ConvertTo-SecureString -String 'hunter2' -Force)", "a -Password ([redacted] [redacted] '[redacted]' -Force)"),
+            ("a -Password \"hunter2 hunter2", "a -Password \"[redacted]"),
+            ("a -Password", "a -Password"),
+        ] {
+            assert_eq!(redact(command), wanted);
+        }
+        // Encoding is not encryption: anyone reading the log could decode it.
+        assert_eq!(redact(&format!("a -enc {} b", encode("-Password hunter22"))), "a -enc [redacted] b");
+        for plain in [format!("a -ep Bypass -enc {} b", encode(&cradle())), r"a -File C:\keys\token.ps1 -x 1".into()] {
+            assert_eq!(redact(&plain), plain);
+        }
     }
 }

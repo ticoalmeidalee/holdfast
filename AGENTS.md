@@ -2,13 +2,13 @@
 
 ## Current State
 Phase 1 built and committed: ransomware canaries, script/fileless command-line detection, and a self-protection Windows service.
-MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 25 tests pass, clean build. Stages and limits are in PLAN.md.
+MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. 27 tests pass, clean build. Stages and limits are in PLAN.md.
 No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
 
 ## Known gaps (deferred, not fixed)
 - Canaries are planted once at startup, so a user added later gets none until the next start.
-- The service's overload re-check does not watch users' Downloads/Desktop folders.
-- Script detection stores the first 300 chars of a command line in events.jsonl, which can leak a typed password.
+- The service's overload re-check covers users' document folders, but not their Temp and Startup folders.
+- Command lines in events.jsonl are redacted by the word before a secret, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) still leaks.
 - The service and the per-user guard can double-log or double-alert the same threat.
 - A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
 

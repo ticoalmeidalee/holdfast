@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
 
-// Declared here because only the guard uses it.
+// Declared here because the guard was their only user.
 #[path = "ransom.rs"]
-mod ransom;
+pub mod ransom;
 #[path = "script.rs"]
 mod script;
 
@@ -471,7 +471,8 @@ fn report_fileless(host: &str, command: &str, memory: &Memory) {
             return;
         }
     }
-    let excerpt: String = command.chars().take(300).collect();
+    // Shortened last, so a cut cannot hide the word that marks a secret.
+    let excerpt: String = script::redact(command).chars().take(300).collect();
     let text = format!("{host} was started in a way attacks often use: {}. Nothing was stopped", why.join(", "));
     let kind = if why == [script::ENCODED] { "info" } else { "warning" };
     store::log_event(kind, format!("{text}. Command: {excerpt}"));

@@ -1,5 +1,6 @@
 //! On-demand scans over many files in parallel.
 use crate::engine::{Engine, Finding, TOO_BIG, TOO_COMPLEX, Verdict, is_cloud_only};
+use crate::guard::ransom;
 use crate::{store, win};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -11,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use walkdir::WalkDir;
+use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
 
 #[derive(Default)]
 pub struct Progress {
@@ -38,13 +40,9 @@ pub fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
 pub fn quick_targets() -> Vec<PathBuf> {
     let env = |v: &str| std::env::var_os(v).map(PathBuf::from).unwrap_or_default();
     let startup = r"Microsoft\Windows\Start Menu\Programs\Startup";
-    let mut t = vec![
-        env("USERPROFILE").join("Downloads"),
-        env("USERPROFILE").join("Desktop"),
-        env("TEMP"),
-        env("APPDATA").join(startup),
-        env("ProgramData").join(startup),
-    ];
+    let profiles = win::known_folder(&FOLDERID_UserProfiles).ok();
+    let mut t = user_folders(&env("USERPROFILE"), profiles.as_deref());
+    t.extend([env("TEMP"), env("APPDATA").join(startup), env("ProgramData").join(startup)]);
     let mut running: Vec<_> =
         win::process_ids().into_iter().filter_map(|p| win::Process::open(p)?.path()).collect();
     running.sort();
@@ -52,6 +50,17 @@ pub fn quick_targets() -> Vec<PathBuf> {
     t.extend(running);
     t.retain(|p| p.exists());
     t
+}
+
+/// The document folders in `home`, or in every profile when `home` is `profiles`, as it is for the service.
+fn user_folders(home: &Path, profiles: Option<&Path>) -> Vec<PathBuf> {
+    let holds_profiles = profiles == Some(home);
+    let mut found = ransom::folders(home, holds_profiles);
+    if !holds_profiles {
+        // `folders` leaves out links, but a user may have moved these to another drive that way.
+        found.extend(["Downloads", "Desktop"].map(|f| home.join(f)).into_iter().filter(|p| p.is_symlink()));
+    }
+    found
 }
 
 /// Earlier results by cache key: empty for clean, otherwise why the file could not be fully checked.
@@ -158,5 +167,30 @@ mod tests {
         assert!(!is_recent(&file.metadata().unwrap()));
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn user_folders_are_found_for_the_service_and_for_one_user() {
+        let users = std::env::temp_dir().join(format!("holdfast-landing-{}", std::process::id()));
+        let wanted = [r"ann\Desktop", r"ann\Documents", r"ann\Downloads", r"bob\Documents"].map(|f| users.join(f));
+        for dir in wanted.iter().cloned().chain([users.join("moved")]) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Someone who moved Downloads to another drive and left a link behind.
+        let link = users.join(r"bob\Downloads");
+        let mut mklink = win::hidden(win::system32("cmd.exe"));
+        mklink.args(["/c", "mklink", "/J"]).arg(&link).arg(users.join("moved"));
+        assert!(mklink.output().unwrap().status.success());
+
+        let found = |home: &Path| {
+            let mut v = user_folders(home, Some(&users));
+            v.sort();
+            v
+        };
+        let (service, ann, bob) = (found(&users), found(&users.join("ann")), found(&users.join("bob")));
+        std::fs::remove_dir_all(&users).unwrap();
+        assert_eq!(service, wanted, "the service must not follow a user's link");
+        assert_eq!(ann, wanted[..3]);
+        assert_eq!(bob, [wanted[3].clone(), link]);
     }
 }
