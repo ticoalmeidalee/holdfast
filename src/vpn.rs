@@ -5,9 +5,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
@@ -58,13 +59,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
             if tunnel_state().map_err(|e| explain(&e))? == Some(SERVICE_RUNNING) {
                 return Ok("The VPN is already on.".into());
             }
-            match change(&args) {
-                Ok(()) => Ok("The VPN is on, and the server answered. It comes back after a restart until you disconnect.".into()),
-                Err(e) if is_error(&e, WAIT_TIMEOUT) => Ok("The VPN is on, but the server has not answered yet. \
-                    If the internet does not work, run holdfast vpn disconnect and check the configuration."
-                    .into()),
-                Err(e) => Err(explain(&e)),
-            }
+            connected(change(&args))
         }
         ["disconnect"] => {
             if tunnel_state().map_err(|e| explain(&e))?.is_none() {
@@ -75,6 +70,19 @@ pub fn command(args: &[String]) -> Result<String, String> {
             Ok("The VPN is off.".into())
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+fn connected(result: io::Result<()>) -> Result<String, String> {
+    match result {
+        Ok(()) => Ok("The VPN is on, and the server answered. It comes back after a restart until you disconnect.".into()),
+        Err(e) if is_error(&e, WAIT_TIMEOUT) => Ok("The VPN is on, but the server has not answered yet. \
+            If the internet does not work, run holdfast vpn disconnect and check the configuration."
+            .into()),
+        Err(e) if is_error(&e, ERROR_READ_FAULT) => Ok("The VPN is on, but WireGuard could not say whether the server answers. \
+            Holdfast's activity list has the details."
+            .into()),
+        Err(e) => Err(explain(&e)),
     }
 }
 
@@ -90,6 +98,7 @@ fn change(args: &[&str]) -> io::Result<()> {
 fn work(args: &[&str]) -> io::Result<()> {
     let pause = || std::thread::sleep(Duration::from_millis(100));
     let run = |args: &[&OsStr]| run_client("wireguard.exe", args).map(|_| ());
+    let log = |text| store::log_event("warning", text);
     match args {
         ["import", file] => {
             let text = read_config(Path::new(file)).map_err(io::Error::other)?.0;
@@ -101,16 +110,8 @@ fn work(args: &[&str]) -> io::Result<()> {
             store::write_atomic(&path, text.as_bytes())
         }
         ["connect"] => {
-            turn_on(&config_path().map_err(io::Error::other)?, run, tunnel_state, pause)?;
-            // WireGuard reports a running tunnel even when the server is wrong or down.
-            for _ in 0..100 {
-                // The VPN is on by now, so a failed look must not count as a failed connection.
-                if matches!(handshake(), Ok(Some(_))) {
-                    return Ok(());
-                }
-                pause();
-            }
-            Err(os_error(WAIT_TIMEOUT))
+            turn_on(&config_path().map_err(io::Error::other)?, run, tunnel_state, pause, log)?;
+            wait_for_server(handshake, run, tunnel_state, pause, log)
         }
         ["disconnect"] => turn_off(run, tunnel_state, pause),
         _ => Err(io::Error::other(USAGE)),
@@ -122,10 +123,13 @@ fn turn_on(
     run: impl Fn(&[&OsStr]) -> io::Result<()>,
     state: impl Fn() -> io::Result<Option<u32>>,
     pause: impl Fn(),
+    log: impl Fn(String),
 ) -> io::Result<()> {
     // One that Windows is already starting only needs waiting for. WireGuard replaces a stopped one itself.
     if matches!(state()?, None | Some(SERVICE_STOPPED)) {
-        run(&["/installtunnelservice".as_ref(), config.as_ref()])?;
+        if let Err(e) = run(&["/installtunnelservice".as_ref(), config.as_ref()]) {
+            return Err(clean_up(e, run, state, pause, log));
+        }
     }
     let result = (|| {
         for _ in 0..300 {
@@ -137,11 +141,66 @@ fn turn_on(
         }
         Err(os_error(ERROR_SERVICE_REQUEST_TIMEOUT))
     })();
-    if result.is_err() {
-        // Left installed, it would try again at every start of Windows.
-        let _ = run(&["/uninstalltunnelservice".as_ref(), NAME.as_ref()]);
+    result.map_err(|e| clean_up(e, run, state, pause, log))
+}
+
+/// Removes a tunnel that failed: left installed, it would try again at every start of Windows.
+/// Returns the cause only when the tunnel is really gone.
+fn clean_up(
+    cause: io::Error,
+    run: impl Fn(&[&OsStr]) -> io::Result<()>,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    pause: impl Fn(),
+    log: impl Fn(String),
+) -> io::Error {
+    if matches!(state(), Ok(None)) {
+        return cause;
     }
-    result
+    let removed = run(&["/uninstalltunnelservice".as_ref(), NAME.as_ref()]);
+    // WireGuard returns before the tunnel has closed. After a failed removal there is nothing to wait for.
+    for _ in 0..if removed.is_ok() { 300 } else { 1 } {
+        if matches!(state(), Ok(None)) {
+            return cause;
+        }
+        pause();
+    }
+    let why = removed.map_or_else(|e| e.to_string(), |()| "Windows still lists it".into());
+    // Logged here, because only an error code gets back from the elevated copy.
+    log(format!("The VPN failed ({cause}), and its tunnel could not be removed: {why}"));
+    os_error(ERROR_SERVICE_EXISTS)
+}
+
+/// WireGuard reports a running tunnel even when the server is wrong or down.
+fn wait_for_server(
+    handshake: impl Fn() -> io::Result<Option<u64>>,
+    run: impl Fn(&[&OsStr]) -> io::Result<()>,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    pause: impl Fn(),
+    log: impl Fn(String),
+) -> io::Result<()> {
+    let mut last = Ok(None);
+    for _ in 0..100 {
+        last = handshake();
+        if matches!(last, Ok(Some(_))) {
+            return Ok(());
+        }
+        match state() {
+            Ok(None | Some(SERVICE_STOPPED)) => {
+                return Err(clean_up(os_error(ERROR_PROCESS_ABORTED), run, state, pause, log));
+            }
+            Err(e) => last = Err(e),
+            Ok(_) => {}
+        }
+        pause();
+    }
+    // The VPN is on by now, so a failed look must not count as a failed connection.
+    Err(os_error(match last {
+        Err(e) => {
+            log(format!("WireGuard could not say whether the VPN server answers: {e}"));
+            ERROR_READ_FAULT
+        }
+        Ok(_) => WAIT_TIMEOUT,
+    }))
 }
 
 fn turn_off(
@@ -193,8 +252,11 @@ fn explain(e: &io::Error) -> String {
     match e.raw_os_error().map(|c| c as u32) {
         Some(ERROR_CANCELLED) => "the administrator prompt was declined, so nothing changed".into(),
         Some(ERROR_ACCESS_DENIED) => "Windows refused administrator access".into(),
-        Some(ERROR_PROCESS_ABORTED) => "WireGuard could not start the VPN, so it was turned off again. Often the server's name \
+        Some(ERROR_PROCESS_ABORTED) => "WireGuard could not keep the VPN running, so it was turned off again. Often the server's name \
             cannot be found, or another VPN is in the way. As administrator, wireguard /dumplog shows the reason"
+            .into(),
+        Some(ERROR_SERVICE_EXISTS) => "the VPN failed, and Holdfast could not confirm that it is off. It may try again at every \
+            start of Windows. Run holdfast vpn disconnect. Holdfast's activity list has the details"
             .into(),
         Some(ERROR_SERVICE_REQUEST_TIMEOUT) => "WireGuard took too long. Check holdfast vpn status".into(),
         Some(ERROR_GEN_FAILURE) => "the administrator step failed. Holdfast's activity list has the details".into(),
@@ -235,9 +297,24 @@ fn run_client(exe: &str, args: &[&OsStr]) -> io::Result<String> {
 fn run(exe: &Path, args: &[&OsStr]) -> io::Result<String> {
     let out = win::hidden(exe).args(args).output()?;
     if !out.status.success() {
-        return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+        return Err(io::Error::other(safe_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into())
+}
+
+/// Another program's error, made fit for logs: one short line without anything that could be a key.
+fn safe_text(text: &str) -> String {
+    // First, because a character that is dropped later could split a key and hide it from the check below.
+    let text: String = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let in_key = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+    let mut safe = String::new();
+    for part in text.split_whitespace().collect::<Vec<_>>().join(" ").split_inclusive(|c| !in_key(c)) {
+        let word = part.trim_end_matches(|c| !in_key(c));
+        // A key has 44 characters. Shorter pieces count too, because WireGuard quotes broken keys.
+        safe += if word.len() >= 24 { "[redacted]" } else { word };
+        safe += &part[word.len()..];
+    }
+    safe.chars().take(300).collect()
 }
 
 /// When the server last answered, in Unix time. Needs administrator rights.
@@ -252,12 +329,106 @@ fn newest_handshake(out: &str) -> Option<u64> {
     out.lines().filter_map(|l| l.split('\t').nth(1)?.trim().parse().ok()).filter(|&t| t > 0).max()
 }
 
+// Declared here because windows-sys has them behind a feature that nothing else in Holdfast needs.
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut PSECURITY_DESCRIPTOR,
+        size: *mut u32,
+    ) -> i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        descriptor: PSECURITY_DESCRIPTOR,
+        revision: u32,
+        parts: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> i32;
+    fn GetNamedSecurityInfoW(
+        name: *const u16,
+        kind: i32,
+        parts: u32,
+        owner: *mut PSID,
+        group: *mut PSID,
+        dacl: *mut *mut ACL,
+        sacl: *mut *mut ACL,
+        descriptor: *mut PSECURITY_DESCRIPTOR,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        name: *const u16,
+        kind: i32,
+        parts: u32,
+        owner: PSID,
+        group: PSID,
+        dacl: *const ACL,
+        sacl: *const ACL,
+    ) -> u32;
+}
+const SDDL_REVISION_1: u32 = 1;
+const SE_FILE_OBJECT: i32 = 1;
+
+/// Full control for SYSTEM and Administrators, passed on to files inside. `P` keeps out what the parent folder allows.
+const LOCKED: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
 /// Only Windows itself and administrators may open the folder, now and for files added later.
 fn lock_folder(dir: &Path) -> io::Result<()> {
-    // The numbers are SYSTEM and Administrators, whose names differ per Windows language.
-    let rights = ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"].map(OsStr::new);
-    let args: Vec<&OsStr> = [dir.as_os_str()].into_iter().chain(rights).collect();
-    run(&win::system32("icacls.exe"), &args).map(|_| ())
+    let (mut descriptor, mut dacl, mut present, mut defaulted) = (null_mut(), null_mut(), 0, 0);
+    // SAFETY: the strings outlive the calls, and the list is used before the descriptor that holds it is freed.
+    let code = unsafe {
+        let text = win::wide(LOCKED);
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        // Setting a missing list would let everyone in.
+        let code = if ok == 0 || dacl.is_null() {
+            ERROR_INVALID_ACL
+        } else {
+            // Replaces the whole list, unlike icacls /grant:r, which keeps what others were granted.
+            let parts = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            SetNamedSecurityInfoW(win::wide(dir).as_ptr(), SE_FILE_OBJECT, parts, null_mut(), null_mut(), dacl, null())
+        };
+        LocalFree(descriptor);
+        code
+    };
+    if code != 0 {
+        return Err(os_error(code));
+    }
+    // A drive without permissions, such as FAT, can accept them and keep nothing.
+    if is_locked(&permissions(dir)?) {
+        return Ok(());
+    }
+    Err(io::Error::other("the VPN folder could not be closed to other users, so the configuration was not saved"))
+}
+
+/// Windows may add flags of its own between `D:P` and the list.
+fn is_locked(permissions: &str) -> bool {
+    permissions.starts_with("D:P") && permissions.split_once('(').map(|p| p.1) == LOCKED.split_once('(').map(|p| p.1)
+}
+
+/// Who may open the folder, in the notation of `LOCKED`.
+fn permissions(dir: &Path) -> io::Result<String> {
+    let (mut descriptor, mut text, mut len) = (null_mut(), null_mut(), 0);
+    let part = DACL_SECURITY_INFORMATION;
+    // SAFETY: Windows allocates both results; the text has `len` characters, and both are freed after their last use.
+    unsafe {
+        let name = win::wide(dir);
+        let code =
+            GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, part, null_mut(), null_mut(), null_mut(), null_mut(), &mut descriptor);
+        if code != 0 {
+            return Err(os_error(code));
+        }
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, part, &mut text, &mut len);
+        let error = io::Error::last_os_error();
+        LocalFree(descriptor);
+        if ok == 0 {
+            return Err(error);
+        }
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize));
+        LocalFree(text.cast());
+        Ok(result.trim_end_matches('\0').into())
+    }
 }
 
 fn read_config(file: &Path) -> Result<(String, bool), String> {
@@ -527,17 +698,39 @@ mod tests {
 
     /// Plays WireGuard: each command and each look at the service is answered from a list.
     fn play(states: &[Option<u32>], on: bool) -> (io::Result<()>, Vec<String>) {
-        let (ran, next) = (RefCell::new(Vec::new()), Cell::new(0));
+        let (result, ran, _) = play_failing(states, "", |run, state, log| {
+            if on { turn_on(Path::new(r"C:\A B\holdfast.conf"), run, state, || {}, log) } else { turn_off(run, state, || {}) }
+        });
+        (result, ran)
+    }
+
+    type Run<'a> = &'a dyn Fn(&[&OsStr]) -> io::Result<()>;
+    type State<'a> = &'a dyn Fn() -> io::Result<Option<u32>>;
+
+    /// Commands named in `failing` fail. Also returns what was logged.
+    fn play_failing(
+        states: &[Option<u32>],
+        failing: &str,
+        act: impl Fn(Run, State, &dyn Fn(String)) -> io::Result<()>,
+    ) -> (io::Result<()>, Vec<String>, String) {
+        let (ran, next, logged) = (RefCell::new(Vec::new()), Cell::new(0), RefCell::new(String::new()));
         let run = |args: &[&OsStr]| {
             ran.borrow_mut().push(args.iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" "));
-            Ok(())
+            let name = args[0].to_str().unwrap();
+            if failing.contains(name) { Err(io::Error::other(format!("{name} broke"))) } else { Ok(()) }
         };
         let state = || {
             let i = next.replace(next.get() + 1);
             Ok(states[i.min(states.len() - 1)])
         };
-        let result = if on { turn_on(Path::new(r"C:\A B\holdfast.conf"), run, state, || {}) } else { turn_off(run, state, || {}) };
-        (result, ran.into_inner())
+        let result = act(&run, &state, &|text| logged.borrow_mut().push_str(&text));
+        (result, ran.into_inner(), logged.into_inner())
+    }
+
+    fn connect_failing(states: &[Option<u32>], failing: &str) -> (io::Error, Vec<String>, String) {
+        let (result, ran, logged) =
+            play_failing(states, failing, |run, state, log| turn_on(Path::new(r"C:\A B\holdfast.conf"), run, state, || {}, log));
+        (result.unwrap_err(), ran, logged)
     }
 
     const INSTALL: &str = r"/installtunnelservice C:\A B\holdfast.conf";
@@ -556,12 +749,70 @@ mod tests {
 
     #[test]
     fn a_tunnel_that_fails_to_start_is_removed() {
-        let (result, ran) = play(&[None, Some(SERVICE_START_PENDING), Some(SERVICE_STOPPED)], true);
+        let (result, ran) = play(&[None, Some(SERVICE_START_PENDING), Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None], true);
         assert!(is_error(&result.unwrap_err(), ERROR_PROCESS_ABORTED));
         assert_eq!(ran, [INSTALL, UNINSTALL]);
-        let (result, ran) = play(&[None, Some(SERVICE_START_PENDING)], true);
+        let mut slow = vec![Some(SERVICE_START_PENDING); 302];
+        (slow[0], slow[301]) = (None, Some(SERVICE_STOP_PENDING));
+        slow.push(None);
+        let (result, ran) = play(&slow, true);
         assert!(is_error(&result.unwrap_err(), ERROR_SERVICE_REQUEST_TIMEOUT));
         assert_eq!(ran, [INSTALL, UNINSTALL]);
+    }
+
+    #[test]
+    fn a_failed_install_leaves_no_tunnel_behind() {
+        let (error, ran, _) = connect_failing(&[None, Some(SERVICE_STOPPED), None], "/installtunnelservice");
+        assert_eq!(ran, [INSTALL, UNINSTALL]);
+        assert_eq!(error.to_string(), "/installtunnelservice broke", "the reason survives a clean removal");
+        let (_, ran, _) = connect_failing(&[None], "/installtunnelservice");
+        assert_eq!(ran, [INSTALL], "nothing was installed, so there is nothing to remove");
+    }
+
+    #[test]
+    fn a_tunnel_that_could_not_be_removed_is_never_called_off() {
+        let left = [None, Some(SERVICE_STOPPED)];
+        for failing in ["/installtunnelservice /uninstalltunnelservice", "/uninstalltunnelservice", "/installtunnelservice", ""] {
+            let (error, ran, logged) = connect_failing(&left, failing);
+            assert_eq!(ran, [INSTALL, UNINSTALL]);
+            let told = explain(&error);
+            assert!(!told.contains("turned off") && told.contains("vpn disconnect"), "{failing:?} told {told:?}");
+            for command in failing.split_whitespace() {
+                assert!(logged.contains(&format!("{command} broke")), "{logged:?}");
+            }
+        }
+        // The removal reports an error, but the tunnel is gone all the same.
+        let gone = [None, Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None];
+        assert!(explain(&connect_failing(&gone, "/uninstalltunnelservice").0).contains("turned off"));
+    }
+
+    #[test]
+    fn waiting_for_the_server_tells_silence_from_a_failed_look_and_a_dead_tunnel() {
+        let wait = |states: &[Option<u32>], look: &dyn Fn() -> io::Result<Option<u64>>| {
+            play_failing(states, "", |run, state, log| wait_for_server(look, run, state, || {}, log))
+        };
+        let on = [Some(SERVICE_RUNNING)];
+        let broken = || Err(io::Error::other("wg broke"));
+
+        let (result, _, logged) = wait(&on, &|| Ok(None));
+        assert!(connected(result).unwrap().contains("the server has not answered yet"));
+        assert_eq!(logged, "");
+
+        let (result, ran, logged) = wait(&on, &broken);
+        let told = connected(result).unwrap();
+        assert!(told.contains("The VPN is on") && !told.contains("has not answered"), "{told}");
+        assert!(ran.is_empty() && logged.contains("wg broke"), "{logged:?}");
+
+        let tries = Cell::new(0);
+        let late = || if tries.replace(tries.get() + 1) == 0 { broken() } else { Ok(Some(1)) };
+        assert!(wait(&on, &late).0.is_ok(), "one failed look is not the end");
+
+        let died = [Some(SERVICE_RUNNING), Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None];
+        for look in [&broken as &dyn Fn() -> _, &|| Ok(None)] {
+            let (result, ran, _) = wait(&died, look);
+            assert!(connected(result).unwrap_err().contains("turned off"));
+            assert_eq!(ran, [UNINSTALL]);
+        }
     }
 
     #[test]
@@ -594,6 +845,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_program_cannot_put_a_key_or_a_flood_into_the_logs() {
+        let key = key();
+        let spaced: String = key.chars().flat_map(|c| [c, '\0']).collect();
+        for leak in [key.clone(), key[1..].into(), format!("PrivateKey={key}"), spaced] {
+            let text = safe_text(&format!("Key is not valid: `{leak}'\r\n\x1b[31mtry again"));
+            assert!(!text.contains(&key[1..9]) && !text.contains(&key[30..40]), "{text}");
+            assert!(text.starts_with("Key is not valid: `[redacted]'") && text.ends_with("try again"), "{text}");
+            assert!(!text.contains(char::is_control), "{text:?}");
+        }
+        assert!(safe_text(&"so many words ".repeat(1000)).chars().count() <= 300);
+        // Through the real path, so that the filter cannot be left out of it.
+        let echo = format!("echo {key}>&2& exit 1");
+        let error = run(&win::system32("cmd.exe"), &["/c", &echo].map(OsStr::new)).unwrap_err();
+        assert_eq!(error.to_string(), "[redacted]");
+    }
+
+    #[test]
     fn paths_with_spaces_survive_elevation() {
         assert_eq!(elevated_args(&["import", r"C:\A B\my.conf"]), r#"vpn "import" "C:\A B\my.conf" --elevated"#);
     }
@@ -616,5 +884,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(found && !absent, "a normal user can still tell whether a VPN is set up");
+    }
+
+    #[test]
+    fn locking_removes_what_others_were_granted_before() {
+        let dir = std::env::temp_dir().join(format!("holdfast vpn grants {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icacls = |path: &Path, args: &[&str]| {
+            let args: Vec<&OsStr> = [path.as_os_str()].into_iter().chain(args.iter().map(OsStr::new)).collect();
+            run(&win::system32("icacls.exe"), &args).unwrap();
+        };
+        // Users, and Everyone.
+        icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)R", "*S-1-1-0:(OI)(CI)R"]);
+        let file = dir.join("holdfast.conf");
+        std::fs::write(&file, "secret").unwrap();
+        let before = permissions(&dir).unwrap();
+        let locked = lock_folder(&dir);
+        let (after, read) = (permissions(&dir).unwrap(), std::fs::read(&file));
+        icacls(&dir, &["/reset"]);
+        icacls(&file, &["/reset"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        locked.unwrap();
+        assert!(before.contains(";;;BU)") && before.contains(";;;WD)"), "{before}");
+        assert!(after.starts_with("D:P"), "{after}");
+        assert_eq!(after.split_once('(').unwrap().1, "A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        if !service::is_admin() {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn only_the_exact_permissions_count_as_locked() {
+        assert!(is_locked("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") && is_locked("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        for weak in [
+            "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)",
+            "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)",
+            "D:NO_ACCESS_CONTROL",
+            "",
+        ] {
+            assert!(!is_locked(weak), "{weak}");
+        }
     }
 }
