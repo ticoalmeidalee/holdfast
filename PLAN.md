@@ -1,0 +1,35 @@
+# Holdfast plan
+
+Goal: an open source antivirus for Windows, shipped as one .exe, that can eventually replace Bitdefender.
+Holdfast is an original program. It contains no Bitdefender code, signatures or branding.
+
+## What a commercial suite does, and where Holdfast stands
+
+| Protection | MVP | How |
+|---|---|---|
+| Known malware | Yes | YARA Forge rules, optional ClamAV signatures, optional hash lists |
+| Quick, full and folder scans | Yes | Parallel, remembers unchanged clean files |
+| Zip archives | Yes | Nested, with zip-bomb limits. ClamAV opens more formats |
+| New file protection | After the write | Watches user-writable folders |
+| Program protection | After the start | Checks each new process within about a quarter second, then stops it |
+| Quarantine and undo | Yes | Restoring a file also trusts that exact content |
+| Daily updates | Yes | Rules and ClamAV, kept only if they load |
+| Block before a file opens or runs | No | Needs a signed kernel driver |
+| Behavior and ransomware rollback | No | Stage 2 and 3 |
+| Script and in-memory attacks | No | Stage 2 (AMSI) |
+| Web, phishing and email filtering | No | Not planned. Browsers and DNS filtering cover part of it |
+| Protection from being killed | No | Needs Microsoft's anti-malware vendor program |
+
+## Stages
+
+1. **MVP (this version).** Second-opinion scanner and background guard. Use it beside a main antivirus.
+2. **Stronger without a driver.** Ransomware bait files, watching script hosts' command lines, an AMSI provider,
+   a Windows service so malware running as the user cannot simply stop it, signed releases.
+3. **Real replacement.** A minifilter driver that blocks before open and run, plus an early-launch driver.
+   This needs a company identity, an EV certificate, Microsoft driver signing and membership of the
+   Microsoft Virus Initiative. Then independent testing (AV-TEST or AV-Comparatives) to prove the quality.
+
+## When it is fair to remove Bitdefender
+
+Removing it now is reasonable only if Microsoft Defender takes over as the main antivirus, with Holdfast beside it.
+Holdfast alone should wait until stage 3 is done and independently tested.
