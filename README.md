@@ -13,6 +13,9 @@ An open source antivirus for Windows 10 and 11 (64-bit) in one .exe. No account,
 Confirmed threats that the guard finds are quarantined automatically. Suspicious files are only reported, as is anything in the
 Windows folder or signed by a trusted publisher and matched only by a rule. Scans never remove anything until you choose to.
 
+The guard also checks how PowerShell, Windows Script Host and similar programs are started. A confirmed malicious script is
+quarantined. Command lines that only look like an attack are reported and never stopped.
+
 A quick scan covers files that arrived in the last 30 days, startup items and running programs. A full scan covers everything
 and can take hours with ClamAV, which needs many seconds for some documents and installers. Later folder and quick scans skip
 files that have not changed. Files over 128 MB are only compared with known hashes, and the results say so.

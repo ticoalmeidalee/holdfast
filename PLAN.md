@@ -16,7 +16,7 @@ Holdfast is an original program. It contains no Bitdefender code, signatures or 
 | Daily updates | Yes | Rules and ClamAV, kept only if they load |
 | Block before a file opens or runs | No | Needs a signed kernel driver |
 | Behavior and ransomware rollback | No | Stage 2 and 3 |
-| Script and in-memory attacks | No | Stage 2 (AMSI) |
+| Script and in-memory attacks | Partly, after the start | Checks script hosts' command lines and the scripts they name. Code hidden inside a running script needs AMSI (stage 2) |
 | Web, phishing and email filtering | No | Not planned. Browsers and DNS filtering cover part of it |
 | Protection from being killed | No | Needs Microsoft's anti-malware vendor program |
 

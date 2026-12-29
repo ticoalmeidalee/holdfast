@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 // Declared here because only the guard uses it.
 #[path = "ransom.rs"]
 mod ransom;
+#[path = "script.rs"]
+mod script;
 
 const SHARING_VIOLATION: i32 = 32;
 /// Ransomware usually starts encrypting soon after launch.
@@ -369,37 +371,109 @@ fn check_file(engine: &Engine, scanner: &mut yara_x::Scanner, path: &Path) -> Op
     None
 }
 
+#[derive(Default)]
+struct Memory {
+    /// Cache keys of programs and scripts that were clean.
+    clean: Mutex<HashSet<u64>>,
+    /// Command lines already reported, so a scheduled task does not raise the same alarm all day.
+    reported: Mutex<HashSet<String>>,
+}
+
 fn watch_processes(engine: &Shared) {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("process threads");
     let mut seen: HashSet<u32> = HashSet::new();
-    let clean: Arc<Mutex<HashSet<u64>>> = Arc::default();
+    let memory: Arc<Memory> = Arc::default();
     loop {
         let ids: HashSet<u32> = win::process_ids().into_iter().collect();
         for &pid in ids.difference(&seen).filter(|&&p| p != std::process::id()) {
             // Opened right away, so the id still belongs to this program when the check ends.
             let Some(process) = win::Process::open(pid) else { continue };
-            let (engine, clean) = (current(engine), clean.clone());
-            pool.spawn(move || check_process(&engine, &process, &clean));
+            // Read now, because it is gone when the program ends.
+            let command = process.command_line();
+            let (engine, memory) = (current(engine), memory.clone());
+            pool.spawn(move || {
+                if let Some(command) = command {
+                    check_script(&engine, &process, &command, &memory);
+                }
+                check_process(&engine, &process, &memory);
+            });
         }
         seen = ids;
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn check_process(engine: &Engine, process: &win::Process, clean: &Mutex<HashSet<u64>>) {
+fn check_process(engine: &Engine, process: &win::Process, memory: &Memory) {
     let Some(path) = process.path().filter(|p| may_stop(p)) else { return };
-    let Ok(meta) = path.metadata() else { return };
-    let key = scan::cache_key(&path, &meta, engine.version);
-    if clean.lock().unwrap().contains(&key) {
+    if let Some(verdict) = check_once(engine, &path, memory) {
+        respond(&path, verdict, Some(process));
+    }
+}
+
+/// Nothing when the file is clean, was clean before and has not changed, or cannot be looked at.
+fn check_once(engine: &Engine, path: &Path, memory: &Memory) -> Option<Verdict> {
+    let meta = path.metadata().ok()?;
+    let key = scan::cache_key(path, &meta, engine.version);
+    if memory.clean.lock().unwrap().contains(&key) {
+        return None;
+    }
+    let verdict = engine.scan_file(&mut engine.scanner(), path);
+    if matches!(verdict, Verdict::Clean) {
+        memory.clean.lock().unwrap().insert(key);
+        return None;
+    }
+    Some(verdict)
+}
+
+/// Looks at what a script host was told to run. The script has already started by now, so this limits the damage.
+fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: &Memory) {
+    let Some(program) = process.path() else { return };
+    let Some(host) = script::host(&program) else { return };
+    let running = script::running(host, command);
+    for path in script::named(host, command).into_iter().filter(|p| p.is_file() && may_stop(p)) {
+        let Some(verdict) = check_once(engine, &path, memory) else { continue };
+        if running.as_ref() == Some(&path) {
+            respond(&path, verdict, Some(process));
+            continue;
+        }
+        // The host may only be reading this file, or be a window the user works in, so it is left running.
+        let malicious = matches!(&verdict, Verdict::Found(f) if f.level == Level::Malicious);
+        if let Some(e) = respond(&path, verdict, None) {
+            store::log_event("warning", format!("Threat NOT removed: {}: {e}", path.display()));
+        }
+        if malicious {
+            let text = format!("{host} was started with {} and was not stopped. It may still be running it.", path.display());
+            store::log_event("warning", text.as_str());
+            notify_user("Check a running script", &text);
+        }
+    }
+    if may_stop(&program) {
+        report_fileless(host, command, memory);
+    }
+}
+
+/// Only reports. Honest installers use the same tricks, and stopping one halfway could do harm.
+fn report_fileless(host: &str, command: &str, memory: &Memory) {
+    let why = script::suspicious(host, command);
+    if why.is_empty() {
         return;
     }
-    match engine.scan_file(&mut engine.scanner(), &path) {
-        Verdict::Clean => {
-            clean.lock().unwrap().insert(key);
+    {
+        let mut reported = memory.reported.lock().unwrap();
+        // Each can be 32,000 characters long, so they are not kept forever.
+        if reported.len() >= 1000 {
+            reported.clear();
         }
-        verdict => {
-            respond(&path, verdict, Some(process));
+        if !reported.insert(command.into()) {
+            return;
         }
+    }
+    let excerpt: String = command.chars().take(300).collect();
+    let text = format!("{host} was started in a way attacks often use: {}. Nothing was stopped", why.join(", "));
+    let kind = if why == [script::ENCODED] { "info" } else { "warning" };
+    store::log_event(kind, format!("{text}. Command: {excerpt}"));
+    if kind == "warning" {
+        notify_user("Suspicious script", &format!("{text}. If you did not start this, disconnect from the network and run a scan."));
     }
 }
 

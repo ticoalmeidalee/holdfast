@@ -7,7 +7,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, UNICODE_STRING};
 use windows_sys::Win32::Security::WinTrust::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -85,6 +86,24 @@ impl Process {
         let mut len = buf.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut len) };
         (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
+    }
+    /// The text the process was started with. Gone once the process has ended.
+    pub fn command_line(&self) -> Option<String> {
+        // Room for the longest command line. Made of u64, because Windows puts a structure with a pointer first.
+        let mut buf = vec![0u64; (size_of::<UNICODE_STRING>() + 65536) / 8];
+        let size = (buf.len() * 8) as u32;
+        // SAFETY: on success the buffer starts with a UNICODE_STRING whose text lies in that same buffer.
+        unsafe {
+            let out = buf.as_mut_ptr();
+            if NtQueryInformationProcess(self.0, ProcessCommandLineInformation, out as _, size, &mut 0) != 0 {
+                return None;
+            }
+            let text = &*(out as *const UNICODE_STRING);
+            if text.Buffer.is_null() {
+                return None;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer, text.Length as usize / 2)))
+        }
     }
     /// How long ago the process started.
     pub fn age(&self) -> Option<Duration> {
