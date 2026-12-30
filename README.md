@@ -56,3 +56,7 @@ abuse.ch offers a large malware hash list with a free account. Download an expor
 ## Credits
 
 Detection uses [YARA-X](https://github.com/VirusTotal/yara-x), rules from [YARA Forge](https://github.com/YARAHQ/yara-forge), domain blocklists from [ShadowWhisperer/BlockLists](https://github.com/ShadowWhisperer/BlockLists), and optionally [ClamAV](https://www.clamav.net). External lists and ClamAV are downloaded from their own projects under their own licenses and are not included here.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
