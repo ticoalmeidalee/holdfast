@@ -5,7 +5,7 @@ use crate::{amsi, clam, driver, engine, firewall, guard, optimize, quarantine, r
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,14 @@ enum Page {
     Optimize,
     Quarantine,
     Activity,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum VaultViewState {
+    Checking,
+    Create,
+    Locked,
+    Unlocked,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -67,6 +75,7 @@ struct TaskGuard(Arc<Shared>);
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         *self.0.task.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.status_generation.fetch_add(1, Ordering::AcqRel);
         self.0.refresh_dirty.store(true, Ordering::Release);
     }
 }
@@ -81,6 +90,7 @@ impl Drop for RefreshGuard {
 
 #[derive(Clone, Default)]
 struct StatusSnapshot {
+    generation: u64,
     protected: bool,
     service_installed: bool,
     service_running: bool,
@@ -110,6 +120,7 @@ fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: 
     let rules_path = engine::rules_path();
     let rules_meta = rules_path.metadata().ok();
     StatusSnapshot {
+        generation: 0,
         protected: guard::is_running(),
         service_installed: service::is_installed(),
         service_running: service::running(),
@@ -151,6 +162,8 @@ struct Shared {
     message: Mutex<Option<(bool, String)>>,
     /// Latest periodic status snapshot computed off the UI thread.
     status: Mutex<Option<StatusSnapshot>>,
+    /// Generation counter incremented on refresh start and status invalidation.
+    status_generation: AtomicU64,
     /// Prevents overlapping background status refreshes when disk or SCM queries are slow.
     refresh_in_flight: AtomicBool,
     /// Signals that state changed and a fresh background refresh should start as soon as possible.
@@ -177,6 +190,7 @@ struct App {
     shared: Arc<Shared>,
     scan: Option<Arc<Scan>>,
     checked: Option<Instant>,
+    status_loaded: bool,
     protected: bool,
     service_installed: bool,
     service_running: bool,
@@ -250,6 +264,7 @@ impl App {
             shared: Arc::default(),
             scan: None,
             checked: None,
+            status_loaded: false,
             protected: false,
             service_installed: false,
             service_running: false,
@@ -347,12 +362,16 @@ fn primary(text: &str, fill: Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(fill)
 }
 
-fn pill(ui: &mut Ui, label: &str, on: bool) {
-    let color = if on { SAFE } else { SOFT };
-    let text = format!("{label}: {}", if on { "On" } else { "Off" });
+fn pill(ui: &mut Ui, label: &str, on: Option<bool>) {
+    let (color, border, state) = match on {
+        Some(true) => (SAFE, SAFE, "On"),
+        Some(false) => (SOFT, LINE, "Off"),
+        None => (SOFT, LINE, "Checking..."),
+    };
+    let text = format!("{label}: {state}");
     egui::Frame::new()
         .fill(PAPER)
-        .stroke(Stroke::new(1.0, if on { SAFE } else { LINE }))
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
@@ -391,6 +410,7 @@ impl App {
 
     fn invalidate_status(&mut self) {
         self.checked = None;
+        self.shared.status_generation.fetch_add(1, Ordering::AcqRel);
         self.shared.refresh_dirty.store(true, Ordering::Release);
     }
 
@@ -458,6 +478,7 @@ impl App {
     }
 
     fn apply_snapshot(&mut self, snap: StatusSnapshot) {
+        self.status_loaded = true;
         self.protected = snap.protected;
         self.service_installed = snap.service_installed;
         self.service_running = snap.service_running;
@@ -479,7 +500,10 @@ impl App {
 
     fn drain_status(&mut self) -> bool {
         let snap = self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(snap) = snap {
+        let current = self.shared.status_generation.load(Ordering::Acquire);
+        if let Some(snap) = snap
+            && snap.generation >= current
+        {
             self.apply_snapshot(snap);
             true
         } else {
@@ -512,13 +536,15 @@ impl App {
             return false;
         }
         self.shared.refresh_dirty.store(false, Ordering::Release);
+        let generation = self.shared.status_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.checked = Some(Instant::now());
         let shared = self.shared.clone();
         let prev_stamp = self.domain_stamp;
         let prev_count = self.domain_count;
         std::thread::spawn(move || {
             let _guard = RefreshGuard(shared.clone());
-            if let Ok(snap) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || collect(prev_stamp, prev_count))) {
+            if let Ok(mut snap) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || collect(prev_stamp, prev_count))) {
+                snap.generation = generation;
                 *shared.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
             }
             if let Some(ctx) = ctx {
@@ -528,46 +554,85 @@ impl App {
         true
     }
 
+    fn home_protection_banner(&self) -> (Color32, &'static str, &'static str) {
+        if !self.status_loaded {
+            return (SOFT, "Checking...", "Reading protection, service, and detection rule status.");
+        }
+        let any_guard = self.protected || self.service_running;
+        match (self.service_running, self.protected, self.rules) {
+            (true, _, _) => (INK, "Windows service is running", "The service uses its own detection rules and quarantine. This window shows your account’s rules and scans."),
+            (false, true, true) => (INK, "Background guard is running", "Run a scan to check that your detection rules load correctly."),
+            (_, _, false) if any_guard => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
+            _ => (ALERT, "Protection is off", "Holdfast only checks files when you run a scan."),
+        }
+    }
+
+    fn vault_view_state(&self, is_unlocked: bool) -> VaultViewState {
+        if !self.status_loaded {
+            VaultViewState::Checking
+        } else if !self.vault_exists {
+            VaultViewState::Create
+        } else if !is_unlocked {
+            VaultViewState::Locked
+        } else {
+            VaultViewState::Unlocked
+        }
+    }
+
+    fn quarantine_tab_label(&self) -> String {
+        if !self.status_loaded {
+            "Quarantine (Checking...)".into()
+        } else {
+            format!("Quarantine ({})", self.items.len())
+        }
+    }
+
+    fn quarantine_empty_message(&self) -> Option<&'static str> {
+        if !self.status_loaded {
+            Some("Checking...")
+        } else if self.items.is_empty() {
+            Some("Quarantine is empty. Threats Holdfast removes are kept here so you can undo a mistake.")
+        } else {
+            None
+        }
+    }
+
     fn home(&mut self, ui: &mut Ui) {
         let busy = self.busy();
-        let any_guard = self.protected || self.service_running;
         card(ui, |ui| {
-            let (color, title, text) = match (self.service_running, self.protected, self.rules) {
-                (true, _, _) => (INK, "Windows service is running", "The service uses its own detection rules and quarantine. This window shows your account’s rules and scans."),
-                (false, true, true) => (INK, "Background guard is running", "Run a scan to check that your detection rules load correctly."),
-                (_, _, false) if any_guard => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
-                _ => (ALERT, "Protection is off", "Holdfast only checks files when you run a scan."),
-            };
+            let (color, title, text) = self.home_protection_banner();
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(26.0).strong().color(color));
                     ui.label(RichText::new(text).color(SOFT));
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if self.protected {
-                            if ui.button("Turn off").clicked() {
-                                self.start("Turning protection off", |_| guard::turn_off().map(|_| "Protection is off".into()));
-                            }
-                        } else if ui.add(primary("Turn on", SAFE)).clicked() {
-                            self.start("Turning protection on", |s| {
-                                if !engine::rules_path().exists() {
-                                    *s.task.lock().unwrap() = Some("Downloading detection rules".into());
-                                    update::run()?;
+                if self.status_loaded {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if self.protected {
+                                if ui.button("Turn off").clicked() {
+                                    self.start("Turning protection off", |_| guard::turn_off().map(|_| "Protection is off".into()));
                                 }
-                                guard::turn_on().map(|_| "Protection is on and will start when you sign in".into())
-                            });
-                        }
+                            } else if ui.add(primary("Turn on", SAFE)).clicked() {
+                                self.start("Turning protection on", |s| {
+                                    if !engine::rules_path().exists() {
+                                        *s.task.lock().unwrap() = Some("Downloading detection rules".into());
+                                        update::run()?;
+                                    }
+                                    guard::turn_on().map(|_| "Protection is on and will start when you sign in".into())
+                                });
+                            }
+                        });
                     });
-                });
+                }
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                pill(ui, "Service", self.service_running);
-                pill(ui, "AMSI", self.amsi_installed);
-                pill(ui, "Web Shield", self.web_enabled);
-                pill(ui, "VPN", self.vpn.running);
-                pill(ui, "Kernel Driver", self.driver_installed);
+                pill(ui, "Service", self.status_loaded.then_some(self.service_running));
+                pill(ui, "AMSI", self.status_loaded.then_some(self.amsi_installed));
+                pill(ui, "Web Shield", self.status_loaded.then_some(self.web_enabled));
+                pill(ui, "VPN", self.status_loaded.then_some(self.vpn.running));
+                pill(ui, "Kernel Driver", self.status_loaded.then_some(self.driver_installed));
             });
         });
 
@@ -932,70 +997,78 @@ impl App {
             });
         });
 
-        if !self.vault_exists {
-            card(ui, |ui| {
-                ui.label(RichText::new("Create Local Password Vault").size(18.0).strong());
-                ui.label(RichText::new("Encrypted locally with Windows CNG AES-256-GCM (PBKDF2-SHA256, 600,000 rounds). Nothing leaves this PC.").color(SOFT));
-                ui.horizontal(|ui| {
-                    ui.label("Master passphrase (10+ chars):");
-                    ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
+        match self.vault_view_state(is_unlocked) {
+            VaultViewState::Checking => {
+                card(ui, |ui| {
+                    ui.label(RichText::new("Checking password vault status...").size(18.0).strong().color(SOFT));
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Confirm passphrase:");
-                    ui.add(egui::TextEdit::singleline(&mut self.vault_confirm).password(true));
-                });
-                ui.add_enabled_ui(!busy, |ui| {
-                    if ui.add(primary("Create vault", SAFE)).clicked() {
-                        if self.vault_pass != self.vault_confirm {
-                            *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "The two passphrases differ.".into()));
-                        } else {
-                            let master = ZeroString(self.vault_pass.clone());
-                            wipe_str(&mut self.vault_pass);
-                            wipe_str(&mut self.vault_confirm);
-                            let shared = self.shared.clone();
-                            self.start("Creating encrypted vault", move |_| {
-                                vault::create(&master.0)?;
-                                if let Ok(mut slot) = shared.vault.lock()
-                                    && slot.generation == vault_gen
-                                {
-                                    slot.unlocked = Some(UnlockedVault { master, data: vault::VaultData::default() });
-                                }
-                                Ok("Password vault created and unlocked. Do not lose your master passphrase.".into())
-                            });
-                        }
-                    }
-                });
-            });
-            return;
-        }
-
-        if !is_unlocked {
-            card(ui, |ui| {
-                ui.label(RichText::new("Unlock Password Vault").size(18.0).strong());
-                ui.horizontal(|ui| {
-                    ui.label("Master passphrase:");
-                    let resp = ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
-                    let enter = !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                return;
+            }
+            VaultViewState::Create => {
+                card(ui, |ui| {
+                    ui.label(RichText::new("Create Local Password Vault").size(18.0).strong());
+                    ui.label(RichText::new("Encrypted locally with Windows CNG AES-256-GCM (PBKDF2-SHA256, 600,000 rounds). Nothing leaves this PC.").color(SOFT));
+                    ui.horizontal(|ui| {
+                        ui.label("Master passphrase (10+ chars):");
+                        ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Confirm passphrase:");
+                        ui.add(egui::TextEdit::singleline(&mut self.vault_confirm).password(true));
+                    });
                     ui.add_enabled_ui(!busy, |ui| {
-                        if ui.add(primary("Unlock", SAFE)).clicked() || (enter && !self.vault_pass.is_empty()) {
-                            let master = ZeroString(self.vault_pass.clone());
-                            wipe_str(&mut self.vault_pass);
-                            let shared = self.shared.clone();
-                            self.start("Unlocking password vault", move |_| {
-                                let data = vault::unlock(&master.0)?;
-                                let count = data.entries.len();
-                                if let Ok(mut slot) = shared.vault.lock()
-                                    && slot.generation == vault_gen
-                                {
-                                    slot.unlocked = Some(UnlockedVault { master, data });
-                                }
-                                Ok(format!("Vault unlocked ({count} entries)."))
-                            });
+                        if ui.add(primary("Create vault", SAFE)).clicked() {
+                            if self.vault_pass != self.vault_confirm {
+                                *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "The two passphrases differ.".into()));
+                            } else {
+                                let master = ZeroString(self.vault_pass.clone());
+                                wipe_str(&mut self.vault_pass);
+                                wipe_str(&mut self.vault_confirm);
+                                let shared = self.shared.clone();
+                                self.start("Creating encrypted vault", move |_| {
+                                    vault::create(&master.0)?;
+                                    if let Ok(mut slot) = shared.vault.lock()
+                                        && slot.generation == vault_gen
+                                    {
+                                        slot.unlocked = Some(UnlockedVault { master, data: vault::VaultData::default() });
+                                    }
+                                    Ok("Password vault created and unlocked. Do not lose your master passphrase.".into())
+                                });
+                            }
                         }
                     });
                 });
-            });
-            return;
+                return;
+            }
+            VaultViewState::Locked => {
+                card(ui, |ui| {
+                    ui.label(RichText::new("Unlock Password Vault").size(18.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Master passphrase:");
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
+                        let enter = !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if ui.add(primary("Unlock", SAFE)).clicked() || (enter && !self.vault_pass.is_empty()) {
+                                let master = ZeroString(self.vault_pass.clone());
+                                wipe_str(&mut self.vault_pass);
+                                let shared = self.shared.clone();
+                                self.start("Unlocking password vault", move |_| {
+                                    let data = vault::unlock(&master.0)?;
+                                    let count = data.entries.len();
+                                    if let Ok(mut slot) = shared.vault.lock()
+                                        && slot.generation == vault_gen
+                                    {
+                                        slot.unlocked = Some(UnlockedVault { master, data });
+                                    }
+                                    Ok(format!("Vault unlocked ({count} entries)."))
+                                });
+                            }
+                        });
+                    });
+                });
+                return;
+            }
+            VaultViewState::Unlocked => {}
         }
 
         card(ui, |ui| {
@@ -1387,8 +1460,8 @@ impl App {
                 ui.label(RichText::new("The Windows service keeps its own SYSTEM quarantine vault separately for security. This list shows threats quarantined by your user account.").small().color(SOFT));
             });
         }
-        if self.items.is_empty() {
-            card(ui, |ui| ui.label("Quarantine is empty. Threats Holdfast removes are kept here so you can undo a mistake."));
+        if let Some(msg) = self.quarantine_empty_message() {
+            card(ui, |ui| ui.label(msg));
         }
         for item in self.items.clone() {
             card(ui, |ui| {
@@ -1477,7 +1550,7 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Holdfast").size(20.0).strong());
                 ui.add_space(16.0);
-                let kept = format!("Quarantine ({})", self.items.len());
+                let kept = self.quarantine_tab_label();
                 for (page, name) in [
                     (Page::Home, "Home"),
                     (Page::Shields, "Shields"),
@@ -1570,11 +1643,40 @@ mod tests {
         }));
         assert!(!overlap_ran.load(Ordering::SeqCst));
 
-        // Release the worker and wait for the snapshot to be applied on the next UI tick.
+        // Release the invalidated worker and wait for it to finish; its stale snapshot must be rejected.
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
+        while app.shared.refresh_in_flight.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "background worker never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.drain_status(), "invalidated snapshot must be rejected");
+        assert!(!app.protected);
+        assert!(!app.vault_exists);
+        assert!(app.items.is_empty());
+
+        // A fresh refresh after invalidation runs and its current snapshot is applied.
+        let mut q_item2: quarantine::Item = serde_json::from_value(serde_json::json!({
+            "path": r"C:\Temp\bad.bin",
+            "threat": "TestThreat",
+            "sha256": hash,
+            "time": 42
+        }))
+        .unwrap();
+        q_item2.id = "q1".into();
+        assert!(app.refresh_with(None, move |_, _| {
+            StatusSnapshot {
+                protected: true,
+                vpn: vpn::VpnView { client_installed: true, imported: true, running: true, summary: "Connected".into() },
+                vault_exists: true,
+                events: vec![store::Event { time: 42, kind: "info".into(), text: "background event".into() }],
+                items: vec![q_item2],
+                ..Default::default()
+            }
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
         while !app.drain_status() {
-            assert!(Instant::now() < deadline, "background snapshot never arrived");
+            assert!(Instant::now() < deadline, "fresh background snapshot never arrived");
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -1586,6 +1688,52 @@ mod tests {
         assert_eq!(app.items[0].id, "q1");
         assert_eq!(app.events.len(), 1);
         assert_eq!(app.events[0].text, "background event");
+    }
+
+    #[test]
+    fn stale_status_snapshot_is_skipped_by_drain_status() {
+        let mut app = App::new(Page::Home);
+        app.shared.status_generation.store(5, Ordering::Release);
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 4,
+            protected: true,
+            vault_exists: true,
+            ..Default::default()
+        });
+        assert!(!app.drain_status(), "stale snapshot must be skipped");
+        assert!(!app.protected);
+        assert!(!app.vault_exists);
+
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 5,
+            protected: true,
+            vault_exists: true,
+            ..Default::default()
+        });
+        assert!(app.drain_status(), "current-generation snapshot must be applied");
+        assert!(app.protected);
+        assert!(app.vault_exists);
+    }
+
+    #[test]
+    fn initial_ui_placeholders_do_not_present_unknown_state_as_fact() {
+        let mut app = App::new(Page::Home);
+        let (_, title, _) = app.home_protection_banner();
+        assert!(title.contains("Checking..."), "expected Checking... placeholder, got {title}");
+        assert_eq!(app.vault_view_state(false), VaultViewState::Checking);
+        assert!(app.quarantine_tab_label().contains("Checking..."), "got {}", app.quarantine_tab_label());
+        assert!(app.quarantine_empty_message().unwrap().contains("Checking..."));
+
+        app.apply_snapshot(StatusSnapshot::default());
+        let (_, title, _) = app.home_protection_banner();
+        assert_eq!(title, "Protection is off");
+        assert_eq!(app.vault_view_state(false), VaultViewState::Create);
+        assert_eq!(app.quarantine_tab_label(), "Quarantine (0)");
+        assert!(app.quarantine_empty_message().unwrap().starts_with("Quarantine is empty"));
+
+        app.apply_snapshot(StatusSnapshot { vault_exists: true, ..Default::default() });
+        assert_eq!(app.vault_view_state(false), VaultViewState::Locked);
+        assert_eq!(app.vault_view_state(true), VaultViewState::Unlocked);
     }
 
     #[test]

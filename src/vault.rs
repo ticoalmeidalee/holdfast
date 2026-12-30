@@ -439,11 +439,13 @@ fn ask_with(
     text: &str,
 ) -> Result<Secret, String> {
     if interactive {
-        match console_read(text) {
-            Ok(secret) => return Ok(secret),
-            Err(ConsoleReadError::NoConsole) => return fallback(),
-            Err(ConsoleReadError::Input(e)) => return Err(format!("could not ask for the passphrase: {e}")),
-        }
+        return match console_read(text) {
+            Ok(secret) => Ok(secret),
+            Err(ConsoleReadError::NoConsole) => {
+                Err("could not ask for the passphrase: no hidden console is available".into())
+            }
+            Err(ConsoleReadError::Input(e)) => Err(format!("could not ask for the passphrase: {e}")),
+        };
     }
     fallback()
 }
@@ -462,17 +464,35 @@ fn read_plain_line(reader: &mut impl BufRead) -> Result<Secret, String> {
     Ok(line)
 }
 
-fn read_console_line(input: HANDLE, mut output: impl Write, text: &str) -> Result<Secret, ConsoleReadError> {
-    let mut prev_mode = 0u32;
-    // SAFETY: GetConsoleMode validates that input is a real console handle.
-    if unsafe { GetConsoleMode(input, &mut prev_mode) } == 0 {
+fn read_console_line(input: HANDLE, output: impl Write, text: &str) -> Result<Secret, ConsoleReadError> {
+    read_console_line_with(
+        input,
+        output,
+        text,
+        |h| {
+            let mut prev_mode = 0u32;
+            // SAFETY: GetConsoleMode validates that h is a real console handle.
+            (unsafe { GetConsoleMode(h, &mut prev_mode) } != 0).then_some(prev_mode)
+        },
+        |h, mode| {
+            // SAFETY: h is verified to be a console input handle.
+            if unsafe { SetConsoleMode(h, mode) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        },
+    )
+}
+
+fn read_console_line_with(
+    input: HANDLE,
+    mut output: impl Write,
+    text: &str,
+    get_mode: impl FnOnce(HANDLE) -> Option<u32>,
+    set_mode: impl FnOnce(HANDLE, u32) -> io::Result<()>,
+) -> Result<Secret, ConsoleReadError> {
+    let Some(prev_mode) = get_mode(input) else {
         return Err(ConsoleReadError::NoConsole);
-    }
+    };
     let mode = (prev_mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
-    // SAFETY: input is verified to be a console input handle.
-    if unsafe { SetConsoleMode(input, mode) } == 0 {
-        return Err(ConsoleReadError::NoConsole);
-    }
+    set_mode(input, mode).map_err(ConsoleReadError::Input)?;
     let _restore_mode = ConsoleModeGuard { handle: input, prev: prev_mode };
 
     output.write_all(text.as_bytes()).map_err(ConsoleReadError::Input)?;
@@ -498,6 +518,14 @@ fn read_console_line(input: HANDLE, mut output: impl Write, text: &str) -> Resul
         line.0.pop();
     }
     Ok(line)
+}
+
+/// Restores only non-console standard handles (pipe/file); console handles belong to the detached console.
+// Residual risk: if parent AttachConsole fails, non-redirected console stdio stays detached and SetStdHandle errors are ignored.
+fn should_restore_std_handle(handle: HANDLE, file_type: u32) -> bool {
+    !handle.is_null()
+        && handle != INVALID_HANDLE_VALUE
+        && (file_type == FILE_TYPE_PIPE || file_type == FILE_TYPE_DISK)
 }
 
 /// Asks in a console window of its own with echo turned off.
@@ -533,8 +561,7 @@ fn prompt(text: &str) -> Result<Secret, ConsoleReadError> {
         }
         let ok = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
         for (id, h, ty) in saved {
-            let preserve = ty == FILE_TYPE_PIPE || ty == FILE_TYPE_DISK || !ok;
-            if preserve && !h.is_null() && h != INVALID_HANDLE_VALUE {
+            if should_restore_std_handle(h, ty) {
                 SetStdHandle(id, h);
             }
         }
@@ -720,15 +747,21 @@ mod tests {
         assert_eq!(got.text().unwrap(), "hidden-pass");
         assert!(!fallback_called);
 
-        // 2. Interactive with no console attached falls back to plain line read.
-        let got = ask_with(
+        // 2. Interactive with no console attached fails closed instead of falling back to visible stdin.
+        let mut no_console_fallback_called = false;
+        let err = ask_with(
             true,
             |_| Err(ConsoleReadError::NoConsole),
-            || read_plain_line(&mut io::Cursor::new(b"fallback-pass\r\n")),
+            || {
+                no_console_fallback_called = true;
+                read_plain_line(&mut io::Cursor::new(b"fallback-pass\r\n"))
+            },
             "Master: ",
         )
+        .err()
         .unwrap();
-        assert_eq!(got.text().unwrap(), "fallback-pass");
+        assert!(!no_console_fallback_called, "interactive NoConsole must not call plain fallback");
+        assert!(err.contains("passphrase"), "{err}");
 
         // 3. Interactive console input failure does not silently fall back to echoing plain read.
         let err = ask_with(
@@ -759,5 +792,56 @@ mod tests {
         assert!(matches!(read_console_line(f.as_raw_handle(), &mut sink, "Pass: "), Err(ConsoleReadError::NoConsole)));
         drop(f);
         let _ = fs::remove_file(&probe);
+    }
+
+    #[test]
+    fn interactive_echo_off_failure_fails_closed_without_visible_fallback() {
+        let mut sink = Vec::new();
+        let res = read_console_line_with(
+            1usize as HANDLE,
+            &mut sink,
+            "Master: ",
+            |_| Some(ENABLE_ECHO_INPUT),
+            |_, _| Err(io::Error::other("echo-off denied")),
+        );
+        assert!(matches!(res, Err(ConsoleReadError::Input(_))), "echo-off failure on a TTY must return Input error");
+        assert!(sink.is_empty(), "prompt must not be written when echo-off failed");
+
+        let mut fallback_called = false;
+        let err = ask_with(
+            true,
+            |text| {
+                let mut out = Vec::new();
+                read_console_line_with(
+                    1usize as HANDLE,
+                    &mut out,
+                    text,
+                    |_| Some(ENABLE_ECHO_INPUT),
+                    |_, _| Err(io::Error::other("echo-off denied")),
+                )
+            },
+            || {
+                fallback_called = true;
+                read_plain_line(&mut io::Cursor::new(b"visible-pass\r\n"))
+            },
+            "Master: ",
+        )
+        .err()
+        .unwrap();
+        assert!(!fallback_called);
+        assert!(err.contains("echo-off denied"), "{err}");
+    }
+
+    #[test]
+    fn failed_parent_reattach_skips_detached_console_handles() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR;
+        let valid = 1usize as HANDLE;
+        // Only pipe/file handles may be restored; console handles belong to the detached console.
+        assert!(should_restore_std_handle(valid, FILE_TYPE_PIPE));
+        assert!(should_restore_std_handle(valid, FILE_TYPE_DISK));
+        assert!(!should_restore_std_handle(valid, FILE_TYPE_CHAR));
+        assert!(!should_restore_std_handle(valid, 0));
+        assert!(!should_restore_std_handle(std::ptr::null_mut(), FILE_TYPE_PIPE));
+        assert!(!should_restore_std_handle(INVALID_HANDLE_VALUE, FILE_TYPE_DISK));
     }
 }

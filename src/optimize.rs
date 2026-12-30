@@ -342,7 +342,8 @@ fn disable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &
     let RunValue { item, exact } = found.ok_or("no startup program of this user has that name")?;
     if let Some(approved_key) = approved_key {
         let approved = approved_values(HKEY_CURRENT_USER, approved_key, 0)?;
-        if let Some(current) = approved.iter().find(|a| same_name(&a.name, &item.name)) {
+        let current_approved = approved.iter().find(|a| same_name(&a.name, &item.name));
+        if let Some(current) = current_approved {
             if !current.exact {
                 return Err("this entry's Task Manager state could not be restored exactly, so it was left alone".into());
             }
@@ -353,6 +354,12 @@ fn disable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &
         let ap_path = approved_backup_path(backup);
         let mut ap_saved = read_approved_backup(&ap_path)?;
         if let Some(at) = ap_saved.iter().position(|a| same_name(&a.name, &item.name)) {
+            if current_approved.is_none_or(|c| c.bytes.as_slice() != APPROVED_ENABLED) {
+                return Err(
+                    "this entry's Task Manager state changed outside Holdfast since it was re-enabled, so it was left alone"
+                        .into(),
+                );
+            }
             // Undo an earlier Holdfast re-enable of a Task Manager-disabled entry by restoring its exact prior bytes.
             let orig = ap_saved.remove(at);
             // SAFETY: both strings end in zero, and the byte length matches the slice.
@@ -388,6 +395,41 @@ fn disable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &
     }
 }
 
+/// Clears a Task Manager disable in `StartupApproved` by saving the exact prior bytes first and writing
+/// `APPROVED_ENABLED`. Returns `Ok(true)` when a disabled state was cleared, or `Ok(false)` otherwise.
+fn enable_approved(approved_key: &str, backup: &Path, name: &str) -> Result<bool, String> {
+    let Some(current) = approved_values(HKEY_CURRENT_USER, approved_key, 0)?
+        .into_iter()
+        .find(|a| same_name(&a.name, name))
+    else {
+        return Ok(false);
+    };
+    if !current.exact {
+        return Err("this entry's Task Manager state could not be restored exactly, so it was left alone".into());
+    }
+    if !is_approved_disabled(&current.bytes) {
+        return Ok(false);
+    }
+    let ap_path = approved_backup_path(backup);
+    let mut ap_saved = read_approved_backup(&ap_path)?;
+    ap_saved.retain(|a| !same_name(&a.name, &current.name));
+    ap_saved.push(ApprovedBackup { name: current.name.clone(), bytes: current.bytes });
+    // Saved first: a crash in between leaves the Task Manager state untouched, never lost.
+    write_approved_backup(&ap_path, &ap_saved)?;
+    // SAFETY: both strings end in zero, and APPROVED_ENABLED is 12 initialized bytes.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            win::wide(approved_key).as_ptr(),
+            win::wide(&current.name).as_ptr(),
+            REG_BINARY,
+            APPROVED_ENABLED.as_ptr() as _,
+            APPROVED_ENABLED.len() as u32,
+        )
+    };
+    if status == ERROR_SUCCESS { Ok(true) } else { Err(windows_error(status)) }
+}
+
 fn enable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &str) -> Result<(), String> {
     let _lock = lock(backup)?;
     let mut saved = read_backup(backup)?;
@@ -404,6 +446,9 @@ fn enable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &s
         };
         if current != ERROR_SUCCESS && current != ERROR_FILE_NOT_FOUND {
             return Err(windows_error(current));
+        }
+        if let Some(approved_key) = approved_key {
+            enable_approved(approved_key, backup, &item.name)?;
         }
         if current == ERROR_FILE_NOT_FOUND {
             let data = win::wide(&item.command);
@@ -424,34 +469,8 @@ fn enable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &s
 
     if let Some(approved_key) = approved_key {
         let run_exists = run_values(HKEY_CURRENT_USER, key)?.into_iter().any(|v| same_name(&v.item.name, name));
-        if run_exists
-            && let Some(current) = approved_values(HKEY_CURRENT_USER, approved_key, 0)?
-                .into_iter()
-                .find(|a| same_name(&a.name, name))
-        {
-            if !current.exact {
-                return Err("this entry's Task Manager state could not be restored exactly, so it was left alone".into());
-            }
-            if is_approved_disabled(&current.bytes) {
-                let ap_path = approved_backup_path(backup);
-                let mut ap_saved = read_approved_backup(&ap_path)?;
-                ap_saved.retain(|a| !same_name(&a.name, &current.name));
-                ap_saved.push(ApprovedBackup { name: current.name.clone(), bytes: current.bytes });
-                // Saved first: a crash in between leaves the Task Manager state untouched, never lost.
-                write_approved_backup(&ap_path, &ap_saved)?;
-                // SAFETY: both strings end in zero, and APPROVED_ENABLED is 12 initialized bytes.
-                let status = unsafe {
-                    RegSetKeyValueW(
-                        HKEY_CURRENT_USER,
-                        win::wide(approved_key).as_ptr(),
-                        win::wide(&current.name).as_ptr(),
-                        REG_BINARY,
-                        APPROVED_ENABLED.as_ptr() as _,
-                        APPROVED_ENABLED.len() as u32,
-                    )
-                };
-                return if status == ERROR_SUCCESS { Ok(()) } else { Err(windows_error(status)) };
-            }
+        if run_exists && enable_approved(approved_key, backup, name)? {
+            return Ok(());
         }
     }
 
@@ -911,6 +930,169 @@ mod tests {
             .unwrap()
             .bytes;
         assert_eq!(still_bytes, tm_disabled_user);
+
+        // SAFETY: cleans up only the isolated test tree.
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) }, ERROR_SUCCESS);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn disable_refuses_stale_approved_backup_after_external_change() {
+        let root = temp("startup-approved-ext");
+        let backup = root.join("disabled.json");
+        let base = format!(r"Software\HoldfastTestApprovedExt-{}", std::process::id());
+        let user_run = format!(r"{base}\UserRun");
+        let user_approved = format!(r"{base}\UserApproved");
+        // SAFETY: clears any leftover isolated test tree.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) };
+
+        let set_str = |key: &str, name: &str, val: &str| {
+            let data = win::wide(val);
+            // SAFETY: strings end in zero and byte size matches the wide buffer.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_SZ,
+                    data.as_ptr() as _,
+                    size_of_val(&data[..]) as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+        let set_bin = |key: &str, name: &str, bytes: &[u8]| {
+            // SAFETY: strings end in zero and byte length matches slice.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_BINARY,
+                    bytes.as_ptr() as _,
+                    bytes.len() as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+
+        let tm_disabled: [u8; 12] = [0x03, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let external_enabled: [u8; 12] = [0x02, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04];
+
+        set_str(&user_run, "Updater", r"C:\Apps\Updater.exe");
+        set_bin(&user_approved, "Updater", &tm_disabled);
+
+        // Holdfast re-enables and saves tm_disabled in the approved backup.
+        enable_in_with(&user_run, Some(&user_approved), &backup, "Updater").unwrap();
+        assert_eq!(read_approved_backup(&approved_backup_path(&backup)).unwrap().len(), 1);
+
+        // Another application later changes the StartupApproved value to a different enabled sequence.
+        set_bin(&user_approved, "Updater", &external_enabled);
+
+        // Disabling must refuse instead of silently overwriting the external state with the older backup.
+        let err = disable_in_with(&user_run, Some(&user_approved), &backup, "Updater").unwrap_err();
+        assert!(err.contains("changed") || err.contains("left alone"), "{err}");
+        let cur_bytes = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(cur_bytes, external_enabled);
+        assert_eq!(run_values(HKEY_CURRENT_USER, &user_run).unwrap().len(), 1);
+        assert_eq!(read_approved_backup(&approved_backup_path(&backup)).unwrap().len(), 1);
+
+        // Deleting StartupApproved externally is also a mismatch and must be refused.
+        // SAFETY: strings end in zero.
+        assert_eq!(
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, win::wide(&user_approved).as_ptr(), win::wide("Updater").as_ptr()) },
+            ERROR_SUCCESS
+        );
+        assert!(disable_in_with(&user_run, Some(&user_approved), &backup, "Updater").is_err());
+        assert!(approved_values(HKEY_CURRENT_USER, &user_approved, 0).unwrap().is_empty());
+        assert_eq!(run_values(HKEY_CURRENT_USER, &user_run).unwrap().len(), 1);
+
+        // SAFETY: cleans up only the isolated test tree.
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) }, ERROR_SUCCESS);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn enable_clears_task_manager_disable_even_with_saved_run_backup() {
+        let root = temp("startup-rereg-tm");
+        let backup = root.join("disabled.json");
+        let base = format!(r"Software\HoldfastTestReregTm-{}", std::process::id());
+        let user_run = format!(r"{base}\UserRun");
+        let user_approved = format!(r"{base}\UserApproved");
+        // SAFETY: clears any leftover isolated test tree.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) };
+
+        let set_str = |key: &str, name: &str, val: &str| {
+            let data = win::wide(val);
+            // SAFETY: strings end in zero and byte size matches the wide buffer.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_SZ,
+                    data.as_ptr() as _,
+                    size_of_val(&data[..]) as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+        let set_bin = |key: &str, name: &str, bytes: &[u8]| {
+            // SAFETY: strings end in zero and byte length matches slice.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_BINARY,
+                    bytes.as_ptr() as _,
+                    bytes.len() as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+
+        let tm_disabled: [u8; 12] = [0x03, 0, 0, 0, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+        // Saved Run backup exists from an earlier Holdfast disable, while the app re-registered in Run
+        // and Task Manager has it disabled in StartupApproved.
+        write_backup(
+            &backup,
+            &[DisabledItem { name: "Updater".into(), command: r"C:\Apps\OldUpdater.exe".into(), expand: false }],
+        )
+        .unwrap();
+        set_str(&user_run, "Updater", r"C:\Apps\NewUpdater.exe");
+        set_bin(&user_approved, "Updater", &tm_disabled);
+
+        enable_in_with(&user_run, Some(&user_approved), &backup, "Updater").unwrap();
+
+        // The newer Run command stays, the obsolete Run backup is removed, and Task Manager disable is cleared.
+        let run_items = run_values(HKEY_CURRENT_USER, &user_run).unwrap();
+        assert_eq!(run_items.len(), 1);
+        assert_eq!(run_items[0].item.command, r"C:\Apps\NewUpdater.exe");
+        assert!(read_backup(&backup).unwrap().is_empty());
+
+        let cur_bytes = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(cur_bytes, APPROVED_ENABLED);
+
+        // And because enable backed up the prior StartupApproved bytes, disabling again restores them.
+        disable_in_with(&user_run, Some(&user_approved), &backup, "Updater").unwrap();
+        let restored = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(restored, tm_disabled);
 
         // SAFETY: cleans up only the isolated test tree.
         assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) }, ERROR_SUCCESS);
