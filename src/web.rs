@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -265,6 +265,12 @@ fn merge_backups(existing: Vec<AdapterBackup>, discovered: Vec<AdapterBackup>) -
     merged
 }
 
+/// The backup shows how the internal network is set up, so only SYSTEM and administrators may read it. Encrypting it for
+/// one account would be wrong here: one administrator may turn the shield on and another, or an uninstall, turn it off.
+fn save_state(cfg: &Path, state: &ShieldState) -> io::Result<()> {
+    store::write_atomic_admin_only(cfg, &serde_json::to_vec_pretty(state).map_err(io::Error::other)?)
+}
+
 fn enable_now() -> io::Result<()> {
     if !service::is_admin() {
         return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
@@ -298,8 +304,7 @@ fn enable_now() -> io::Result<()> {
 
     // Step 2: Persist and flush backup BEFORE changing any adapter DNS.
     let state = ShieldState { adapters: merged };
-    let json = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
-    store::write_atomic(&cfg, &json)?;
+    save_state(&cfg, &state)?;
 
     // Step 3: Apply Holdfast DNS; roll back on error.
     let payload = serde_json::to_string(&state.adapters).map_err(io::Error::other)?;
@@ -340,12 +345,9 @@ fn disable_now() -> io::Result<()> {
         }
         let unresolved = parse_adapter_backup(&String::from_utf8_lossy(&out.stdout))?;
         if !unresolved.is_empty() {
-            let kept = serde_json::to_vec_pretty(&ShieldState { adapters: unresolved.clone() }).map_err(io::Error::other)?;
-            store::write_atomic(&cfg, &kept)?;
-            return Err(io::Error::other(format!(
-                "{} offline adapter(s) could not be restored yet; backup kept for retry",
-                unresolved.len()
-            )));
+            let count = unresolved.len();
+            save_state(&cfg, &ShieldState { adapters: unresolved })?;
+            return Err(io::Error::other(format!("{count} offline adapter(s) could not be restored yet; backup kept for retry")));
         }
     }
     std::fs::remove_file(&cfg)?;
@@ -625,6 +627,15 @@ pub fn run_dns_loop(
     let mut bind_warned = false;
     let mut buf = [0u8; 4096];
 
+    // An older version left its backup readable for everyone. The service can close it.
+    if service::is_admin()
+        && let Ok(cfg) = config_path()
+        && cfg.exists()
+        && let Err(e) = store::restrict_to_admins(&cfg)
+    {
+        store::log_event("warning", format!("The Web Shield backup is still readable for other users: {e}"));
+    }
+
     while !stop.load(Relaxed) {
         if !should_run() {
             listener = None;
@@ -775,6 +786,26 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert!(merged[0].dhcp, "original DHCP flag for GUID {{1}} must be preserved");
         assert_eq!(merged[1].guid, "{2}");
+    }
+
+    #[test]
+    fn only_administrators_can_read_the_dns_backup() {
+        if service::is_admin() {
+            return; // Administrators may read it.
+        }
+        let dir = std::env::temp_dir().join(format!("holdfast-dns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cfg, older) = (dir.join("web-shield.json"), dir.join("older.json"));
+        let adapter = AdapterBackup { guid: "{1}".into(), alias: "LAN".into(), dhcp: false, servers: vec!["10.0.0.1".into()] };
+        std::fs::write(&cfg, "readable").unwrap();
+        save_state(&cfg, &ShieldState { adapters: vec![adapter] }).unwrap();
+        std::fs::write(&older, "readable").unwrap();
+        store::restrict_to_admins(&older).unwrap();
+        let read = [&cfg, &older].map(|p| std::fs::read(p).map_err(|e| e.kind()));
+        let seen = cfg.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, [const { Err(io::ErrorKind::PermissionDenied) }; 2]);
+        assert!(seen, "a normal user can still tell whether the shield is on");
     }
 
     /// An upstream that takes questions and never answers.

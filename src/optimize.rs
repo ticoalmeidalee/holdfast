@@ -1,6 +1,6 @@
 //! Startup programs that can be switched off and back on, and cleanup of old temporary files.
 use crate::{store, win};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -26,6 +26,8 @@ const APPROVED_FOLDER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Ex
 const APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 /// Holdfast's own entry, written by `guard::turn_on`.
 const OWN_ENTRY: &str = "Holdfast";
+/// Starts a backup file that Windows encrypted for this account, because commands can hold passwords.
+const PROTECTED: &[u8] = b"HFDPAPI1";
 const MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const USAGE: &str = "use holdfast optimize scan, clean or startup [disable <name> | enable <name>]";
 
@@ -258,23 +260,36 @@ fn approved_backup_path(backup: &Path) -> PathBuf {
 }
 
 /// A damaged list is an error, never an empty list that the next save would make permanent.
+fn read_list<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+    let file = match fs::read(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let json = match file.strip_prefix(PROTECTED) {
+        Some(sealed) => store::unprotect(sealed)
+            .map_err(|e| format!("{} is damaged or belongs to another Windows account: {e}", path.display()))?,
+        None => file,
+    };
+    serde_json::from_slice(&json).map_err(|e| format!("{} is damaged: {e}", path.display()))
+}
+
 fn read_backup(path: &Path) -> Result<Vec<DisabledItem>, String> {
-    match fs::read(path) {
-        Ok(json) => serde_json::from_slice(&json).map_err(|e| format!("{} is damaged: {e}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
-    }
+    read_list(path)
 }
 
 fn read_approved_backup(path: &Path) -> Result<Vec<ApprovedBackup>, String> {
-    match fs::read(path) {
-        Ok(json) => serde_json::from_slice(&json).map_err(|e| format!("{} is damaged: {e}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
-    }
+    read_list(path)
+}
+
+/// The text of a list from an older version, which kept it readable. A damaged list is not one, and stays as it is.
+fn unprotected(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::read(path).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&file).is_ok().then_some(file)
 }
 
 /// Held while the list and the registry change together, so two copies of Holdfast cannot undo each other's work.
+/// Also encrypts what an older version left readable.
 fn lock(backup: &Path) -> Result<File, String> {
     let path = backup.with_extension("lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| is_link(&m)) {
@@ -288,15 +303,25 @@ fn lock(backup: &Path) -> Result<File, String> {
         .open(&path)
         .map_err(|e| e.to_string())?;
     file.lock().map_err(|e| e.to_string())?;
+    for path in [backup.to_path_buf(), approved_backup_path(backup)] {
+        if let Some(json) = unprotected(&path) {
+            write_protected(&path, &json)?;
+        }
+    }
     Ok(file)
 }
 
+fn write_protected(path: &Path, json: &[u8]) -> Result<(), String> {
+    let sealed = store::protect(json).map_err(|e| e.to_string())?;
+    store::write_atomic(path, &[PROTECTED, &sealed].concat()).map_err(|e| e.to_string())
+}
+
 fn write_backup(path: &Path, items: &[DisabledItem]) -> Result<(), String> {
-    store::write_atomic(path, &serde_json::to_vec_pretty(items).unwrap()).map_err(|e| e.to_string())
+    write_protected(path, &serde_json::to_vec(items).unwrap())
 }
 
 fn write_approved_backup(path: &Path, items: &[ApprovedBackup]) -> Result<(), String> {
-    store::write_atomic(path, &serde_json::to_vec_pretty(items).unwrap()).map_err(|e| e.to_string())
+    write_protected(path, &serde_json::to_vec(items).unwrap())
 }
 
 pub fn list_disabled_startup() -> Result<Vec<DisabledItem>, String> {
@@ -305,6 +330,9 @@ pub fn list_disabled_startup() -> Result<Vec<DisabledItem>, String> {
 
 /// Leaves out anything that is back in the registry, because it does start.
 fn list_disabled_in(key: &str, backup: &Path) -> Result<Vec<DisabledItem>, String> {
+    if [backup, &approved_backup_path(backup)].into_iter().any(|p| unprotected(p).is_some()) {
+        lock(backup)?;
+    }
     let active = run_values(HKEY_CURRENT_USER, key)?;
     let mut items = read_backup(backup)?;
     items.retain(|i| !active.iter().any(|v| same_name(&v.item.name, &i.name)));
@@ -710,6 +738,40 @@ mod tests {
             assert!(junk_dirs(bad.into()).is_err(), "{bad}");
         }
         assert_eq!(junk_dirs(r"D:\TEMP".into()).unwrap()[0], Path::new(r"D:\TEMP"));
+    }
+
+    #[test]
+    fn readable_startup_backups_are_encrypted_and_foreign_or_damaged_ones_refused() {
+        let root = temp("startup-protect");
+        let backup = root.join("disabled.json");
+        let approved = approved_backup_path(&backup);
+        // Never created: nothing here gets as far as the registry.
+        let key = format!(r"Software\HoldfastTestProtect-{}", std::process::id());
+        let items = [DisabledItem { name: "Sync".into(), command: r"C:\Sync.exe --token=hunter2".into(), expand: true }];
+        let bytes = [ApprovedBackup { name: "Sync".into(), bytes: vec![3, 0, 0, 0, 0x11, 0xfe] }];
+        // As the older version wrote them.
+        fs::write(&backup, serde_json::to_vec_pretty(&items).unwrap()).unwrap();
+        fs::write(&approved, serde_json::to_vec_pretty(&bytes).unwrap()).unwrap();
+        assert_eq!(list_disabled_in(&key, &backup).unwrap(), items);
+        for path in [&backup, &approved] {
+            let raw = fs::read(path).unwrap();
+            assert!(raw.starts_with(PROTECTED), "{}", path.display());
+            assert!(!raw.windows(4).any(|w| w == b"Sync" || w == b"hunt"));
+        }
+        assert_eq!(read_backup(&backup).unwrap(), items);
+        assert_eq!(read_approved_backup(&approved).unwrap(), bytes);
+
+        let good = fs::read(&backup).unwrap();
+        let foreign = [PROTECTED, &store::for_another_account(good[PROTECTED.len()..].to_vec())].concat();
+        let mut altered = good.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        for bad in [foreign, altered, good[..good.len() / 2].to_vec(), PROTECTED.to_vec()] {
+            fs::write(&backup, &bad).unwrap();
+            assert!(list_disabled_in(&key, &backup).is_err() && enable_in(&key, &backup, "Sync").is_err());
+            assert_eq!(fs::read(&backup).unwrap(), bad, "kept, never replaced by an empty list");
+        }
+        assert!(run_values(HKEY_CURRENT_USER, &key).unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Runs against a key of its own, never the real startup programs.
