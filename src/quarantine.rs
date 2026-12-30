@@ -38,7 +38,7 @@ enum Part {
     Content = 2,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Item {
     pub path: PathBuf,
     pub threat: String,
@@ -229,29 +229,105 @@ pub fn add_with_firewall(f: &Finding, firewall_requested: bool) -> io::Result<()
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub items: Vec<Item>,
+    /// Number of quarantine entries (or directory reads) that could not be opened or decrypted.
+    pub unreadable: usize,
+    /// Set when the quarantine folder itself could not be read cleanly.
+    pub dir_error: Option<String>,
+}
+
+impl Listing {
+    pub fn is_incomplete(&self) -> bool {
+        self.unreadable > 0 || self.dir_error.is_some()
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        match (&self.dir_error, self.unreadable) {
+            (Some(err), 0) => Some(format!("The quarantine folder could not be read: {err}")),
+            (Some(err), n) => Some(format!(
+                "The quarantine folder could not be fully read ({err}), and {n} quarantined item(s) could not be opened or decrypted."
+            )),
+            (None, 0) => None,
+            (None, 1) => Some("1 quarantined item could not be opened or decrypted and was left in place.".into()),
+            (None, n) => Some(format!("{n} quarantined items could not be opened or decrypted and were left in place.")),
+        }
+    }
+}
+
 pub fn list() -> Vec<Item> {
-    list_in(&dir())
+    list_with_status().items
+}
+
+/// Lists readable quarantined items alongside any directory or decryption failures, so incomplete
+/// results are never mistaken for an empty quarantine.
+pub fn list_with_status() -> Listing {
+    list_report_in(&store::data_dir().join("quarantine"))
 }
 
 fn list_in(dir: &Path) -> Vec<Item> {
-    let mut items: Vec<Item> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "vault"))
-        .filter_map(|e| {
-            let vault = e.path();
-            let read = File::open(&vault).and_then(|f| read_details(&mut BufReader::new(f)));
-            let (mut item, key) = read.map_err(|e| warn(&vault, "cannot be read and was left alone", &e)).ok()?;
-            if key.is_none() && let Err(e) = convert(&vault) {
-                warn(&vault, "could not be encrypted yet", &e);
+    list_report_in(dir).items
+}
+
+fn list_report_in(dir: &Path) -> Listing {
+    match dir.try_exists() {
+        Ok(false) => return Listing::default(),
+        Err(e) => {
+            return Listing {
+                items: Vec::new(),
+                unreadable: 0,
+                dir_error: Some(e.to_string()),
+            };
+        }
+        Ok(true) => {}
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Listing::default(),
+        Err(e) => {
+            return Listing {
+                items: Vec::new(),
+                unreadable: 0,
+                dir_error: Some(e.to_string()),
+            };
+        }
+    };
+    let mut listing = Listing::default();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                listing.unreadable += 1;
+                if listing.dir_error.is_none() {
+                    listing.dir_error = Some(e.to_string());
+                }
+                continue;
             }
-            item.id = e.file_name().to_string_lossy().into();
-            Some(item)
-        })
-        .collect();
-    items.sort_by_key(|i| std::cmp::Reverse(i.time));
-    items
+        };
+        let vault = entry.path();
+        if !vault.extension().is_some_and(|x| x == "vault") {
+            continue;
+        }
+        let read = File::open(&vault).and_then(|f| read_details(&mut BufReader::new(f)));
+        let (mut item, key) = match read {
+            Ok(ok) => ok,
+            Err(e) => {
+                warn(&vault, "cannot be read and was left alone", &e);
+                if e.kind() != io::ErrorKind::NotFound {
+                    listing.unreadable += 1;
+                }
+                continue;
+            }
+        };
+        if key.is_none() && let Err(e) = convert(&vault) {
+            warn(&vault, "could not be encrypted yet", &e);
+        }
+        item.id = entry.file_name().to_string_lossy().into();
+        listing.items.push(item);
+    }
+    listing.items.sort_by_key(|i| std::cmp::Reverse(i.time));
+    listing
 }
 
 /// What `list` had to leave out, given how many items it found.
@@ -654,6 +730,54 @@ mod tests {
         if !crate::service::is_admin() {
             assert!(in_service(&["list"]).unwrap_err().contains("administrator"));
         }
+    }
+
+    #[test]
+    fn list_report_surfaces_directory_and_decryption_failures() {
+        let root = root().join("list-report");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Non-existent quarantine folder is genuinely empty, not incomplete.
+        let missing = list_report_in(&root.join("missing"));
+        assert!(missing.items.is_empty() && !missing.is_incomplete() && missing.summary().is_none());
+
+        // A file where the quarantine directory should be yields a directory error, never clean empty.
+        let not_a_dir = root.join("not-a-dir");
+        fs::write(&not_a_dir, b"occupied").unwrap();
+        let bad_dir = list_report_in(&not_a_dir);
+        assert!(bad_dir.items.is_empty());
+        assert!(bad_dir.is_incomplete());
+        assert!(bad_dir.dir_error.is_some());
+        assert!(bad_dir.summary().unwrap().contains("could not be read"));
+
+        // Damaged/foreign entries alongside a readable entry report both readable items and unreadable count.
+        let dir = root.join("quarantine");
+        fs::create_dir_all(&dir).unwrap();
+        let good = seal(&sample_item(&root.join("good.bin"), b"ok", Some(false)), b"ok".to_vec()).unwrap();
+        fs::write(dir.join("good.vault"), &good).unwrap();
+        fs::write(dir.join("corrupt.vault"), b"not valid vault data").unwrap();
+        let mut foreign = good.clone();
+        let key_at = MAGIC.len() + 4;
+        let key_end = key_at + u32::from_le_bytes(good[MAGIC.len()..key_at].try_into().unwrap()) as usize;
+        foreign[key_at..key_end].copy_from_slice(&store::for_another_account(good[key_at..key_end].to_vec()));
+        fs::write(dir.join("foreign.vault"), &foreign).unwrap();
+
+        let mixed = list_report_in(&dir);
+        assert_eq!(mixed.items.len(), 1);
+        assert_eq!(mixed.items[0].id, "good.vault");
+        assert_eq!(mixed.unreadable, 2);
+        assert!(mixed.is_incomplete());
+        assert!(mixed.summary().unwrap().contains("2 quarantined items"));
+
+        // When only unreadable entries remain, items is empty but is_incomplete is still true.
+        fs::remove_file(dir.join("good.vault")).unwrap();
+        let only_bad = list_report_in(&dir);
+        assert!(only_bad.items.is_empty());
+        assert_eq!(only_bad.unreadable, 2);
+        assert!(only_bad.is_incomplete());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

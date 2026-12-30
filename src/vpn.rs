@@ -44,21 +44,123 @@ const NO_ANSWER: u32 = OWN | WAIT_TIMEOUT;
 const ANSWER_UNKNOWN: u32 = OWN | ERROR_READ_FAULT;
 const NOT_CONFIRMED: u32 = OWN | ERROR_SERVICE_NOT_ACTIVE;
 
+/// Functional health of the VPN tunnel, distinguishing running service state from confirmed server reachability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VpnHealth {
+    /// Tunnel service is running and WireGuard confirmed a server handshake.
+    Active,
+    /// Tunnel service is running, but a non-admin session cannot query WireGuard handshakes.
+    RunningUnverified,
+    /// Tunnel service is running, but the server has not answered yet.
+    NoHandshake,
+    /// Tunnel service is running, but WireGuard could not report handshake status.
+    HandshakeError,
+    /// Tunnel service stopped with an error.
+    StoppedWithError,
+    /// Tunnel service is turning on or off.
+    Transitioning,
+    /// WireGuard client is installed and a config is imported, but the tunnel is off.
+    Configured,
+    /// WireGuard client is installed, but no configuration has been imported.
+    NotConfigured,
+    /// WireGuard for Windows is not installed.
+    ClientMissing,
+    /// Tunnel state or paths could not be queried.
+    #[default]
+    Unavailable,
+}
+
 /// Snapshot of VPN state for the desktop UI.
 #[derive(Clone, Debug, Default)]
 pub struct VpnView {
     pub client_installed: bool,
     pub imported: bool,
     pub running: bool,
+    pub health: VpnHealth,
     pub summary: String,
 }
 
 pub fn view() -> VpnView {
-    let client_installed = client_dir().and_then(|d| find_client(&d)).is_ok();
-    let imported = config_path().is_ok_and(|p| is_imported(&p));
-    let running = tunnel_state().ok().flatten() == Some(SERVICE_RUNNING);
-    let summary = status().unwrap_or_else(|e| format!("VPN status unavailable: {e}"));
-    VpnView { client_installed, imported, running, summary }
+    let client_result = client_dir().and_then(|d| find_client(&d));
+    let imported = config_path().map(|p| is_imported(&p));
+    let state = tunnel_state().map_err(|e| explain(&e));
+    classify_view(state, service::is_admin(), handshake, client_result, imported, store::now())
+}
+
+fn classify_view(
+    state: Result<Option<u32>, String>,
+    is_admin: bool,
+    handshake_result: impl FnOnce() -> io::Result<Option<u64>>,
+    client_result: Result<(), String>,
+    imported: Result<bool, String>,
+    now: u64,
+) -> VpnView {
+    let client_installed = client_result.is_ok();
+    let imported_ok = imported.as_ref().copied().unwrap_or(false);
+    let state = match state {
+        Ok(s) => s,
+        Err(e) => {
+            return VpnView {
+                client_installed,
+                imported: imported_ok,
+                running: false,
+                health: VpnHealth::Unavailable,
+                summary: format!("VPN status unavailable: {e}"),
+            };
+        }
+    };
+    if state == Some(SERVICE_RUNNING) {
+        let (health, server) = if !is_admin {
+            (
+                VpnHealth::RunningUnverified,
+                "Run as administrator to confirm whether the server answers.".into(),
+            )
+        } else {
+            match handshake_result() {
+                Ok(Some(time)) => (
+                    VpnHealth::Active,
+                    format!("The server last answered {} seconds ago.", now.saturating_sub(time)),
+                ),
+                Ok(None) => (VpnHealth::NoHandshake, "The server has not answered yet.".into()),
+                Err(e) => (
+                    VpnHealth::HandshakeError,
+                    format!("WireGuard could not say whether the server answers: {e}"),
+                ),
+            }
+        };
+        return VpnView {
+            client_installed,
+            imported: imported_ok,
+            running: true,
+            health,
+            summary: format!("The VPN is on. {server}"),
+        };
+    }
+    if let Err(e) = client_result {
+        return VpnView {
+            client_installed: false,
+            imported: imported_ok,
+            running: false,
+            health: VpnHealth::ClientMissing,
+            summary: format!("The VPN is off: {e}."),
+        };
+    }
+    let (health, summary) = match state {
+        Some(SERVICE_STOPPED) => (
+            VpnHealth::StoppedWithError,
+            "The VPN is off, because WireGuard stopped with an error. Run holdfast vpn connect to try again.".into(),
+        ),
+        Some(_) => (VpnHealth::Transitioning, "The VPN is turning on or off.".into()),
+        None => match imported {
+            Ok(true) => (VpnHealth::Configured, "The VPN is off. Run holdfast vpn connect to turn it on.".into()),
+            Ok(false) => (
+                VpnHealth::NotConfigured,
+                "The VPN is not set up. Run holdfast vpn import <file> with a WireGuard configuration file.".into(),
+            ),
+            Err(e) => (VpnHealth::Unavailable, format!("VPN status unavailable: {e}")),
+        },
+    };
+    VpnView { client_installed: true, imported: imported_ok, running: false, health, summary }
 }
 
 pub fn import_file(path: &Path) -> Result<String, String> {
@@ -203,6 +305,7 @@ fn remove_all(
 
 const NOT_SAVED: &str = "the configuration was not saved. Delete that folder as administrator and import again";
 const NOT_TURNED_ON: &str = "the VPN was not turned on. Delete that folder as administrator and import the configuration again";
+const NOT_ENCRYPTED: &str = "the configuration was not encrypted. Delete that folder as administrator and import again";
 
 fn save_config(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().unwrap();
@@ -245,16 +348,24 @@ fn ready(config: &Path) -> io::Result<()> {
 /// Encrypts a configuration that an older version stored in plain text. Needs administrator rights.
 /// While a tunnel is installed the file stays, because Windows starts the tunnel from it.
 pub fn protect_stored() {
-    let result = config_path().map_err(io::Error::other).and_then(|config| {
-        if !unprotected(&config).try_exists()? || tunnel_state()?.is_some() {
-            return Ok(());
-        }
-        check_owner(config.parent().unwrap(), "the configuration was not encrypted. Delete that folder as administrator and import again")?;
-        ready(&config)
-    });
+    let result = config_path()
+        .map_err(io::Error::other)
+        .and_then(|config| protect_stored_checked(&config, tunnel_state, ensure_config_locked));
     if let Err(e) = result {
         store::log_event("warning", format!("The VPN's private key is still stored without encryption: {}", plain(&e)));
     }
+}
+
+fn protect_stored_checked(
+    config: &Path,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    ensure_acl: impl Fn(&Path, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    if !unprotected(config).try_exists()? || state()?.is_some() {
+        return Ok(());
+    }
+    ensure_acl(config, NOT_ENCRYPTED)?;
+    ready(config)
 }
 
 fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
@@ -299,7 +410,8 @@ fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-/// WireGuard runs the configuration as SYSTEM, so its folder must still belong to Windows.
+/// WireGuard runs the configuration as SYSTEM, so its folder and files must belong to a trusted owner
+/// and keep the restrictive SYSTEM + Administrators DACL required by machine-scoped DPAPI.
 fn connect(
     config: &Path,
     run: impl Fn(&[&OsStr]) -> io::Result<()>,
@@ -307,7 +419,18 @@ fn connect(
     pause: impl Fn(),
     log: impl Fn(String),
 ) -> io::Result<()> {
-    check_owner(config.parent().unwrap(), NOT_TURNED_ON)?;
+    connect_checked(config, ensure_config_locked, run, state, pause, log)
+}
+
+fn connect_checked(
+    config: &Path,
+    ensure_acl: impl Fn(&Path, &str) -> io::Result<()>,
+    run: impl Fn(&[&OsStr]) -> io::Result<()>,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    pause: impl Fn(),
+    log: impl Fn(String),
+) -> io::Result<()> {
+    ensure_acl(config, NOT_TURNED_ON)?;
     // A tunnel that is already starting has read its file.
     if matches!(state()?, None | Some(SERVICE_STOPPED)) {
         ready(config)?;
@@ -581,13 +704,15 @@ const SE_FILE_OBJECT: i32 = 1;
 
 /// Full control for SYSTEM and Administrators, passed on to files inside. `P` keeps out what the parent folder allows.
 const LOCKED: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// Full control for SYSTEM and Administrators on an individual stored config file.
+const LOCKED_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
-/// Only Windows itself and administrators may open the folder, now and for files added later.
-fn lock_folder(dir: &Path) -> io::Result<()> {
+/// Applies a protected DACL SDDL string to `path` via `SetNamedSecurityInfoW`.
+fn apply_protected_dacl(path: &Path, sddl: &str) -> io::Result<()> {
     let (mut descriptor, mut dacl, mut present, mut defaulted) = (null_mut(), null_mut(), 0, 0);
     // SAFETY: the strings outlive the calls, and the list is used before the descriptor that holds it is freed.
     let code = unsafe {
-        let text = win::wide(LOCKED);
+        let text = win::wide(sddl);
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -598,19 +723,57 @@ fn lock_folder(dir: &Path) -> io::Result<()> {
         } else {
             // Replaces the whole list, unlike icacls /grant:r, which keeps what others were granted.
             let parts = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-            SetNamedSecurityInfoW(win::wide(dir).as_ptr(), SE_FILE_OBJECT, parts, null_mut(), null_mut(), dacl, null())
+            SetNamedSecurityInfoW(win::wide(path).as_ptr(), SE_FILE_OBJECT, parts, null_mut(), null_mut(), dacl, null())
         };
         LocalFree(descriptor);
         code
     };
-    if code != 0 {
-        return Err(os_error(code));
-    }
+    if code != 0 { Err(os_error(code)) } else { Ok(()) }
+}
+
+/// Only Windows itself and administrators may open the folder, now and for files added later.
+fn lock_folder(dir: &Path) -> io::Result<()> {
+    apply_protected_dacl(dir, LOCKED)?;
     // A drive without permissions, such as FAT, can accept them and keep nothing.
     if is_locked(&security(dir, DACL_SECURITY_INFORMATION)?) {
         return Ok(());
     }
     Err(io::Error::other("the VPN folder could not be closed to other users, so the configuration was not saved"))
+}
+
+fn lock_file(file: &Path) -> io::Result<()> {
+    apply_protected_dacl(file, LOCKED_FILE)?;
+    if is_file_locked(&security(file, DACL_SECURITY_INFORMATION)?) {
+        return Ok(());
+    }
+    Err(io::Error::other("the VPN configuration file could not be closed to other users"))
+}
+
+/// Verifies trusted folder ownership and verifies or restores the restrictive SYSTEM + Administrators DACL
+/// on the VPN folder and any stored config files before machine-scoped DPAPI migration or tunnel use.
+fn ensure_config_locked(config: &Path, outcome: &str) -> io::Result<()> {
+    let dir = config.parent().unwrap();
+    check_owner(dir, outcome)?;
+    if !is_locked(&security(dir, DACL_SECURITY_INFORMATION)?) {
+        lock_folder(dir)?;
+        // Re-check owner after locking, closing any window before the ACL was tightened.
+        check_owner(dir, outcome)?;
+    }
+    let old = unprotected(config);
+    for file in [config, old.as_path()] {
+        match security(file, DACL_SECURITY_INFORMATION) {
+            Ok(dacl) => {
+                check_owner(file, outcome)?;
+                if !is_file_locked(&dacl) {
+                    lock_file(file)?;
+                    check_owner(file, outcome)?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Leaves an open file or folder to Windows, administrators and the current user, whatever its parent folder allows.
@@ -647,6 +810,13 @@ pub fn make_folder_private(dir: &Path) -> io::Result<()> {
 /// Windows may add flags of its own between `D:P` and the list.
 fn is_locked(permissions: &str) -> bool {
     permissions.starts_with("D:P") && permissions.split_once('(').map(|p| p.1) == LOCKED.split_once('(').map(|p| p.1)
+}
+
+/// Accepts either an inherited-only SYSTEM + Administrators DACL from the locked folder or an explicit protected one.
+fn is_file_locked(permissions: &str) -> bool {
+    let Some((_, aces)) = permissions.split_once('(') else { return false };
+    (permissions.starts_with("D:P") && aces == "A;;FA;;;SY)(A;;FA;;;BA)")
+        || (permissions.starts_with("D:") && aces == "A;ID;FA;;;SY)(A;ID;FA;;;BA)")
 }
 
 /// An owner can always change the permissions back, so a folder that someone else made first is not safe for the key.
@@ -1401,7 +1571,7 @@ mod tests {
         let stored = own.join("holdfast.conf.dpapi");
         write_config(&stored, &config()).unwrap();
         let (result, ran, _) = play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| {
-            connect(&stored, run, state, || {}, log)
+            connect_checked(&stored, |p, why| check_owner(p.parent().unwrap(), why), run, state, || {}, log)
         });
         std::fs::remove_dir_all(&own).unwrap();
         assert!(result.is_ok() && ran.len() == 1, "a trusted folder still connects");
@@ -1415,7 +1585,9 @@ mod tests {
         std::fs::write(&old, config()).unwrap();
         assert!(is_imported(&stored), "an older configuration still counts as set up");
         let turn_on = || {
-            play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| connect(&stored, run, state, || {}, log))
+            play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+                connect_checked(&stored, |p, why| check_owner(p.parent().unwrap(), why), run, state, || {}, log)
+            })
         };
         let (result, ran, _) = turn_on();
         result.unwrap();
@@ -1446,8 +1618,9 @@ mod tests {
             std::fs::write(&stored, &data).unwrap();
             std::fs::write(&old, config()).unwrap();
             for state in [None, Some(SERVICE_STOPPED)] {
-                let (result, ran, logged) =
-                    play_failing(&[state, state, Some(SERVICE_RUNNING)], "", |run, state, log| connect(&stored, run, state, || {}, log));
+                let (result, ran, logged) = play_failing(&[state, state, Some(SERVICE_RUNNING)], "", |run, state, log| {
+                    connect_checked(&stored, |p, why| check_owner(p.parent().unwrap(), why), run, state, || {}, log)
+                });
                 let told = result.unwrap_err().to_string();
                 assert!(told.contains("damaged") && told.contains("Import it again"), "{told}");
                 assert!(!told.contains(&key()[1..9]) && logged.is_empty(), "{told}");
@@ -1463,6 +1636,110 @@ mod tests {
     }
 
     #[test]
+    fn migration_and_connect_revalidate_and_restore_restrictive_acl() {
+        let dir = std::env::temp_dir().join(format!("holdfast vpn acl revalidate {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let icacls = |path: &Path, args: &[&str]| {
+            let args: Vec<&OsStr> = [path.as_os_str()].into_iter().chain(args.iter().map(OsStr::new)).collect();
+            run(&win::system32("icacls.exe"), &args).unwrap();
+        };
+        let (stored, old) = (dir.join("holdfast.conf.dpapi"), dir.join("holdfast.conf"));
+        std::fs::write(&old, config()).unwrap();
+        // Loosen both folder and file with explicit Users + Everyone read grants.
+        icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)R", "*S-1-1-0:(OI)(CI)R"]);
+        icacls(&old, &["/inheritance:d"]);
+        icacls(&old, &["/grant", "*S-1-5-32-545:R", "*S-1-1-0:R"]);
+        assert!(!is_locked(&security(&dir, DACL_SECURITY_INFORMATION).unwrap()));
+        assert!(!is_file_locked(&security(&old, DACL_SECURITY_INFORMATION).unwrap()));
+
+        // Real ensure_config_locked restores both folder and file DACLs to SYSTEM + Administrators only.
+        ensure_config_locked(&stored, NOT_ENCRYPTED).unwrap();
+        let dir_after = security(&dir, DACL_SECURITY_INFORMATION).unwrap();
+        let file_after = security(&old, DACL_SECURITY_INFORMATION).unwrap();
+
+        // Reset permissions to test connect() restoring a drifted DACL directly.
+        icacls(&dir, &["/reset"]);
+        icacls(&old, &["/reset"]);
+        icacls(&dir, &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        assert!(!is_locked(&security(&dir, DACL_SECURITY_INFORMATION).unwrap()));
+        let (connect_res, ran, _) = play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+            connect(&stored, run, state, || {}, log)
+        });
+        let dir_after_connect = security(&dir, DACL_SECURITY_INFORMATION).unwrap();
+
+        // Clean up temp folder regardless of privilege level.
+        icacls(&dir, &["/reset"]);
+        if old.exists() {
+            icacls(&old, &["/reset"]);
+        }
+        if stored.exists() {
+            icacls(&stored, &["/reset"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(is_locked(&dir_after), "folder DACL must be restored: {dir_after}");
+        assert!(is_file_locked(&file_after), "file DACL must be restored: {file_after}");
+        assert!(is_locked(&dir_after_connect), "connect must restore drifted folder DACL: {dir_after_connect}");
+        if service::is_admin() {
+            connect_res.unwrap();
+            assert_eq!(ran.len(), 1);
+        } else {
+            // Non-admin cannot read inside the newly locked SY+BA folder, so connect fails closed and never runs WireGuard.
+            assert!(connect_res.is_err());
+            assert!(ran.is_empty());
+        }
+    }
+
+    #[test]
+    fn migration_and_connect_refuse_to_proceed_when_acl_check_fails() {
+        let dir = std::env::temp_dir().join(format!("holdfast vpn acl fail {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stored, old) = (dir.join("holdfast.conf.dpapi"), dir.join("holdfast.conf"));
+        std::fs::write(&old, config()).unwrap();
+
+        let fail_acl = |_: &Path, _: &str| Err(io::Error::other("ACL could not be restored"));
+        let mig_err = protect_stored_checked(&stored, || Ok(None), fail_acl).unwrap_err();
+        assert!(mig_err.to_string().contains("ACL could not be restored"));
+        assert!(!stored.exists() && old.exists(), "migration must not write dpapi or delete plain config on ACL failure");
+
+        let (conn_res, ran, _) = play_failing(&[None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+            connect_checked(&stored, fail_acl, run, state, || {}, log)
+        });
+        assert!(conn_res.unwrap_err().to_string().contains("ACL could not be restored"));
+        assert!(ran.is_empty() && !stored.exists(), "connect must not migrate or launch WireGuard on ACL failure");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vpn_view_reserves_active_health_for_confirmed_handshake() {
+        // Non-admin running tunnel is RunningUnverified, never Active.
+        let unverified = classify_view(Ok(Some(SERVICE_RUNNING)), false, || Ok(Some(90)), Ok(()), Ok(true), 100);
+        assert!(unverified.running);
+        assert_eq!(unverified.health, VpnHealth::RunningUnverified);
+
+        // Admin running tunnel with handshake is Active.
+        let active = classify_view(Ok(Some(SERVICE_RUNNING)), true, || Ok(Some(90)), Ok(()), Ok(true), 100);
+        assert_eq!(active.health, VpnHealth::Active);
+        assert!(active.summary.contains("10 seconds ago"));
+
+        // Admin running tunnel with no handshake or error is degraded (NoHandshake / HandshakeError).
+        let silent = classify_view(Ok(Some(SERVICE_RUNNING)), true, || Ok(None), Ok(()), Ok(true), 100);
+        assert_eq!(silent.health, VpnHealth::NoHandshake);
+        let err = classify_view(Ok(Some(SERVICE_RUNNING)), true, || Err(io::Error::other("wg failed")), Ok(()), Ok(true), 100);
+        assert_eq!(err.health, VpnHealth::HandshakeError);
+
+        // Stopped with error, configured off, not configured, missing client, and SCM error are distinct.
+        assert_eq!(classify_view(Ok(Some(SERVICE_STOPPED)), false, || Ok(None), Ok(()), Ok(true), 100).health, VpnHealth::StoppedWithError);
+        assert_eq!(classify_view(Ok(None), false, || Ok(None), Ok(()), Ok(true), 100).health, VpnHealth::Configured);
+        assert_eq!(classify_view(Ok(None), false, || Ok(None), Ok(()), Ok(false), 100).health, VpnHealth::NotConfigured);
+        assert_eq!(classify_view(Ok(None), false, || Ok(None), Err("missing".into()), Ok(false), 100).health, VpnHealth::ClientMissing);
+        assert_eq!(classify_view(Err("scm".into()), false, || Ok(None), Ok(()), Ok(true), 100).health, VpnHealth::Unavailable);
+    }
+
+    #[test]
     fn only_the_exact_permissions_count_as_locked() {
         assert!(is_locked("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") && is_locked("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
         for weak in [
@@ -1474,5 +1751,9 @@ mod tests {
         ] {
             assert!(!is_locked(weak), "{weak}");
         }
+        assert!(is_file_locked("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+        assert!(is_file_locked("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)"));
+        assert!(!is_file_locked("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"));
+        assert!(!is_file_locked("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;;FR;;;WD)"));
     }
 }

@@ -4,8 +4,12 @@ use crate::scan::Progress;
 use crate::{amsi, clam, driver, engine, firewall, guard, optimize, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
+use std::ffi::c_void;
+use std::io;
 use std::path::PathBuf;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +23,275 @@ const ALERT: Color32 = Color32::from_rgb(168, 50, 38);
 const WARN: Color32 = Color32::from_rgb(138, 86, 8);
 
 const DASHBOARD_RECENT_EVENTS: usize = 5;
+const CLIPBOARD_SECRET_TTL: Duration = Duration::from_secs(30);
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const EXCLUDE_MONITOR_FORMAT: &str = "ExcludeClipboardContentFromMonitorProcessing";
+const CAN_INCLUDE_HISTORY_FORMAT: &str = "CanIncludeInClipboardHistory";
+const CAN_UPLOAD_CLOUD_FORMAT: &str = "CanUploadToCloudClipboard";
+const SERVICE_QUARANTINE_HINT: &str = "The Windows service keeps its own SYSTEM quarantine separately, even after the service is stopped or removed. \
+In an administrator terminal, run `holdfast quarantine --service` to list it and `holdfast restore --service <id>` (or `--all`) to restore.";
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    fn RegisterClipboardFormatW(format_name: *const u16) -> u32;
+    fn GetClipboardSequenceNumber() -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageLevel {
+    Success,
+    Warning,
+    Error,
+}
+
+impl MessageLevel {
+    fn color(self) -> Color32 {
+        match self {
+            Self::Success => SAFE,
+            Self::Warning => WARN,
+            Self::Error => ALERT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PillState {
+    Checking,
+    Active,
+    Installed,
+    Configured,
+    Degraded,
+    Unavailable,
+}
+
+impl PillState {
+    fn style(self) -> (Color32, Color32, &'static str) {
+        match self {
+            Self::Checking => (SOFT, LINE, "Checking..."),
+            Self::Active => (SAFE, SAFE, "Active"),
+            Self::Installed => (INK, LINE, "Installed"),
+            Self::Configured => (INK, LINE, "Configured"),
+            Self::Degraded => (WARN, WARN, "Degraded"),
+            Self::Unavailable => (SOFT, LINE, "Unavailable"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShieldPill {
+    label: &'static str,
+    state: PillState,
+    detail: &'static str,
+}
+
+trait ClipboardBackend: Send + Sync + 'static {
+    /// Writes `secret` with Windows clipboard privacy/history-exclusion formats and returns the new sequence number.
+    fn write_private_secret(&self, secret: &str) -> io::Result<u32>;
+    /// Clears the clipboard only if its sequence number still equals `expected_seq`.
+    fn clear_if_unchanged(&self, expected_seq: u32) -> io::Result<bool>;
+}
+
+struct WinClipboard;
+
+fn register_privacy_formats() -> io::Result<(u32, u32, u32)> {
+    let reg = |name: &str| -> io::Result<u32> {
+        let wide = win::wide(name);
+        // SAFETY: `wide` is null-terminated and outlives the call.
+        let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if id == 0 { Err(io::Error::last_os_error()) } else { Ok(id) }
+    };
+    Ok((
+        reg(EXCLUDE_MONITOR_FORMAT)?,
+        reg(CAN_INCLUDE_HISTORY_FORMAT)?,
+        reg(CAN_UPLOAD_CLOUD_FORMAT)?,
+    ))
+}
+
+fn open_clipboard_retry() -> io::Result<()> {
+    for attempt in 0..10 {
+        // SAFETY: null owner window is valid for transient clipboard writes and clears.
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            return Ok(());
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Allocates moveable global memory, copies `bytes` into it, and hands ownership to the Windows clipboard.
+/// Wipes and frees the allocation on any failure before Windows takes ownership.
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> io::Result<()> {
+    // SAFETY: allocation size matches `bytes.len()`; memory is locked only for copy/wipe and freed if Windows rejects it.
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if hmem.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let err = io::Error::last_os_error();
+            GlobalFree(hmem);
+            return Err(err);
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format, hmem).is_null() {
+            let err = io::Error::last_os_error();
+            let wipe = GlobalLock(hmem);
+            if !wipe.is_null() {
+                for i in 0..bytes.len() {
+                    std::ptr::write_volatile(wipe.cast::<u8>().add(i), 0);
+                }
+                compiler_fence(Ordering::SeqCst);
+                GlobalUnlock(hmem);
+            }
+            GlobalFree(hmem);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn wipe_bytes(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` points to valid initialized memory inside `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+    buf.clear();
+}
+
+/// Builds the exact set of clipboard entries written in one transaction for a password secret:
+/// UTF-16LE `CF_UNICODETEXT` plus the Windows clipboard history/monitor/cloud exclusion formats.
+fn build_private_clipboard_entries(secret: &str, exclude_fmt: u32, history_fmt: u32, cloud_fmt: u32) -> Vec<(u32, Vec<u8>)> {
+    let mut utf16_bytes = Vec::with_capacity((secret.len() + 1) * 2);
+    for unit in secret.encode_utf16().chain([0u16]) {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    vec![
+        (CF_UNICODETEXT, utf16_bytes),
+        (exclude_fmt, 1u32.to_le_bytes().to_vec()),
+        (history_fmt, 0u32.to_le_bytes().to_vec()),
+        (cloud_fmt, 0u32.to_le_bytes().to_vec()),
+    ]
+}
+
+impl ClipboardBackend for WinClipboard {
+    fn write_private_secret(&self, secret: &str) -> io::Result<u32> {
+        let (exclude_fmt, history_fmt, cloud_fmt) = register_privacy_formats()?;
+        let mut entries = build_private_clipboard_entries(secret, exclude_fmt, history_fmt, cloud_fmt);
+        open_clipboard_retry()?;
+        let write_result = (|| -> io::Result<()> {
+            // SAFETY: clipboard is currently open by this thread.
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for (format, bytes) in &entries {
+                set_clipboard_bytes(*format, bytes)?;
+            }
+            Ok(())
+        })();
+        for (_, bytes) in &mut entries {
+            wipe_bytes(bytes);
+        }
+        if write_result.is_err() {
+            // Never leave plaintext on the clipboard without its privacy exclusion formats.
+            // SAFETY: clipboard is open by this thread.
+            unsafe { EmptyClipboard() };
+        }
+        // SAFETY: matches `open_clipboard_retry` above.
+        unsafe { CloseClipboard() };
+        write_result?;
+        // SAFETY: read-only query of the current clipboard sequence counter.
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn clear_if_unchanged(&self, expected_seq: u32) -> io::Result<bool> {
+        // SAFETY: read-only sequence check avoids opening the clipboard when it already changed.
+        if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+            return Ok(false);
+        }
+        open_clipboard_retry()?;
+        unsafe {
+            let same = GetClipboardSequenceNumber() == expected_seq;
+            let res = if same {
+                if EmptyClipboard() == 0 { Err(io::Error::last_os_error()) } else { Ok(true) }
+            } else {
+                Ok(false)
+            };
+            CloseClipboard();
+            res
+        }
+    }
+}
+
+struct ActiveClipboardSecret {
+    seq: u32,
+    cancel: mpsc::Sender<()>,
+}
+
+#[derive(Default)]
+struct SecretClipboard {
+    active: Arc<Mutex<Option<ActiveClipboardSecret>>>,
+}
+
+impl SecretClipboard {
+    fn copy_secret(&self, secret: &str) -> io::Result<u32> {
+        self.copy_secret_with(Arc::new(WinClipboard), secret, CLIPBOARD_SECRET_TTL)
+    }
+
+    fn copy_secret_with(
+        &self,
+        backend: Arc<dyn ClipboardBackend>,
+        secret: &str,
+        ttl: Duration,
+    ) -> io::Result<u32> {
+        // Cancel any previous expiry timer first without clearing, since we are about to replace the secret.
+        if let Some(prev) = self.active.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(prev.cancel);
+        }
+        let seq = backend.write_private_secret(secret)?;
+        let (tx, rx) = mpsc::channel::<()>();
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveClipboardSecret { seq, cancel: tx });
+        let active = self.active.clone();
+        std::thread::spawn(move || {
+            if matches!(rx.recv_timeout(ttl), Err(RecvTimeoutError::Timeout)) {
+                let _ = backend.clear_if_unchanged(seq);
+                let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|a| a.seq == seq) {
+                    *guard = None;
+                }
+            }
+        });
+        Ok(seq)
+    }
+
+    fn clear_now(&self) {
+        self.clear_now_with(&WinClipboard);
+    }
+
+    fn clear_now_with(&self, backend: &dyn ClipboardBackend) {
+        if let Some(active) = self.active.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(active.cancel);
+            let _ = backend.clear_if_unchanged(active.seq);
+        }
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -102,6 +375,7 @@ struct StatusSnapshot {
     driver_installed: bool,
     driver_status: String,
     web_enabled: bool,
+    web_health: Option<web::Health>,
     domain_count: usize,
     domain_stamp: Option<(u64, std::time::SystemTime)>,
     vpn: vpn::VpnView,
@@ -110,6 +384,8 @@ struct StatusSnapshot {
     rules_modified: Option<std::time::SystemTime>,
     clam: bool,
     items: Vec<quarantine::Item>,
+    quarantine_unreadable: usize,
+    quarantine_error: Option<String>,
     events: Vec<store::Event>,
     startup: Option<Result<StartupSnapshot, String>>,
 }
@@ -127,6 +403,9 @@ fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: 
     };
     let rules_path = engine::rules_path();
     let rules_meta = rules_path.metadata().ok();
+    let web_enabled = web::is_enabled();
+    let web_health = Some(if web_enabled { web::health() } else { web::Health::Disabled });
+    let listing = quarantine::list_with_status();
     StatusSnapshot {
         generation: 0,
         protected: guard::is_running(),
@@ -136,7 +415,8 @@ fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: 
         amsi_status: amsi::status(),
         driver_installed: driver::is_driver_installed(),
         driver_status: driver::status(),
-        web_enabled: web::is_enabled(),
+        web_enabled,
+        web_health,
         domain_count,
         domain_stamp: stamp,
         vpn: vpn::view(),
@@ -144,7 +424,9 @@ fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: 
         rules: rules_meta.is_some(),
         rules_modified: rules_meta.and_then(|m| m.modified().ok()),
         clam: clam::is_installed(),
-        items: quarantine::list(),
+        items: listing.items,
+        quarantine_unreadable: listing.unreadable,
+        quarantine_error: listing.dir_error,
         events: store::recent_events(200),
         startup: Some(collect_startup()),
     }
@@ -167,8 +449,8 @@ type StartupSnapshot = (Vec<optimize::StartupItem>, Vec<optimize::DisabledItem>)
 struct Shared {
     /// What the background task is doing, if one is running.
     task: Mutex<Option<String>>,
-    /// Result of the last action: (is an error, text).
-    message: Mutex<Option<(bool, String)>>,
+    /// Result of the last action: (severity, text).
+    message: Mutex<Option<(MessageLevel, String)>>,
     /// Latest periodic status snapshot computed off the UI thread.
     status: Mutex<Option<StatusSnapshot>>,
     /// Generation counter incremented on refresh start and status invalidation.
@@ -178,7 +460,7 @@ struct Shared {
     /// Signals that state changed and a fresh background refresh should start as soon as possible.
     refresh_dirty: AtomicBool,
     /// Cached live Web Shield health status (probed off the UI thread).
-    web_status: Mutex<Option<(bool, String)>>,
+    web_status: Mutex<Option<(web::Health, String)>>,
     /// Cached firewall block list refreshed on demand.
     firewall_apps: Mutex<Option<Result<Vec<String>, String>>>,
     /// Cached shadow copy snapshots refreshed on demand.
@@ -189,6 +471,8 @@ struct Shared {
     clear_vault_draft: AtomicBool,
     /// Cached optimizer junk scan result.
     junk: Mutex<Option<Result<optimize::JunkReport, String>>>,
+    /// Tracks an active private password clipboard write so it clears after timeout, lock, or exit if unchanged.
+    clipboard: SecretClipboard,
 }
 
 struct App {
@@ -206,6 +490,7 @@ struct App {
     driver_installed: bool,
     driver_status: String,
     web_enabled: bool,
+    web_health: Option<web::Health>,
     domain_count: usize,
     domain_stamp: Option<(u64, std::time::SystemTime)>,
     vpn: vpn::VpnView,
@@ -226,6 +511,8 @@ struct App {
     rules_modified: Option<std::time::SystemTime>,
     clam: bool,
     items: Vec<quarantine::Item>,
+    quarantine_unreadable: usize,
+    quarantine_error: Option<String>,
     events: Vec<store::Event>,
     startup: Option<Result<StartupSnapshot, String>>,
     confirm_delete: Option<String>,
@@ -233,6 +520,7 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.shared.clipboard.clear_now();
         wipe_str(&mut self.vault_pass);
         wipe_str(&mut self.vault_confirm);
         wipe_str(&mut self.new_pass);
@@ -282,6 +570,7 @@ impl App {
             driver_installed: false,
             driver_status: String::new(),
             web_enabled: false,
+            web_health: None,
             domain_count: 0,
             domain_stamp: None,
             vpn: vpn::VpnView::default(),
@@ -302,6 +591,8 @@ impl App {
             rules_modified: None,
             clam: false,
             items: vec![],
+            quarantine_unreadable: 0,
+            quarantine_error: None,
             events: vec![],
             startup: None,
             confirm_delete: None,
@@ -459,20 +750,32 @@ fn dashboard_card(ui: &mut Ui, heading: &str, color: Color32, title: &str, detai
     })
 }
 
-fn pill(ui: &mut Ui, label: &str, on: Option<bool>) {
-    let (color, border, state) = match on {
-        Some(true) => (SAFE, SAFE, "On"),
-        Some(false) => (SOFT, LINE, "Off"),
-        None => (SOFT, LINE, "Checking..."),
-    };
-    let text = format!("{label}: {state}");
+fn web_health_color(health: web::Health) -> Color32 {
+    match health {
+        web::Health::Active => SAFE,
+        web::Health::NoDomains | web::Health::Down => WARN,
+        web::Health::Disabled => SOFT,
+    }
+}
+
+fn format_uninstall_service_message(msg: String) -> String {
+    if msg.contains("quarantine --service") {
+        msg
+    } else {
+        format!("{msg} {SERVICE_QUARANTINE_HINT}")
+    }
+}
+
+fn pill(ui: &mut Ui, item: ShieldPill) {
+    let (color, border, state) = item.state.style();
+    let text = format!("{}: {state}", item.label);
     egui::Frame::new()
         .fill(PAPER)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(color).strong());
+            ui.label(RichText::new(text).small().color(color).strong()).on_hover_text(item.detail);
         });
 }
 
@@ -481,7 +784,19 @@ impl App {
         self.shared.task.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
+    fn set_message(&self, level: MessageLevel, text: impl Into<String>) {
+        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((level, text.into()));
+    }
+
     fn start(&mut self, label: &str, work: impl FnOnce(&Shared) -> Result<String, String> + Send + 'static) {
+        self.start_with_level(label, move |shared| work(shared).map(|s| (MessageLevel::Success, s)));
+    }
+
+    fn start_with_level(
+        &mut self,
+        label: &str,
+        work: impl FnOnce(&Shared) -> Result<(MessageLevel, String), String> + Send + 'static,
+    ) {
         {
             let mut task = self.shared.task.lock().unwrap_or_else(|e| e.into_inner());
             if task.is_some() {
@@ -498,8 +813,8 @@ impl App {
                 Err(_) => Err("Background task stopped unexpectedly.".into()),
             };
             *shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some(match result {
-                Ok(s) => (false, s),
-                Err(e) => (true, e),
+                Ok((level, s)) => (level, s),
+                Err(e) => (MessageLevel::Error, e),
             });
         });
         self.invalidate_status();
@@ -567,6 +882,7 @@ impl App {
         self.driver_installed = snap.driver_installed;
         self.driver_status = snap.driver_status;
         self.web_enabled = snap.web_enabled;
+        self.web_health = snap.web_health;
         self.domain_count = snap.domain_count;
         self.domain_stamp = snap.domain_stamp;
         self.vpn = snap.vpn;
@@ -575,6 +891,8 @@ impl App {
         self.rules_modified = snap.rules_modified;
         self.clam = snap.clam;
         self.items = snap.items;
+        self.quarantine_unreadable = snap.quarantine_unreadable;
+        self.quarantine_error = snap.quarantine_error;
         self.events = snap.events;
         self.startup = snap.startup;
     }
@@ -660,9 +978,29 @@ impl App {
         }
     }
 
+    fn quarantine_listing_status(&self) -> quarantine::Listing {
+        quarantine::Listing {
+            items: Vec::new(),
+            unreadable: self.quarantine_unreadable,
+            dir_error: self.quarantine_error.clone(),
+        }
+    }
+
+    fn quarantine_incomplete(&self) -> bool {
+        self.quarantine_listing_status().is_incomplete()
+    }
+
+    fn quarantine_incomplete_message(&self) -> Option<String> {
+        self.quarantine_listing_status().summary()
+    }
+
     fn quarantine_tab_label(&self) -> String {
         if !self.status_loaded {
             "Quarantine (Checking...)".into()
+        } else if self.quarantine_unreadable > 0 {
+            format!("Quarantine ({} + {} unreadable)", self.items.len(), self.quarantine_unreadable)
+        } else if self.quarantine_error.is_some() {
+            format!("Quarantine ({}, incomplete)", self.items.len())
         } else {
             format!("Quarantine ({})", self.items.len())
         }
@@ -671,6 +1009,8 @@ impl App {
     fn quarantine_empty_message(&self) -> Option<&'static str> {
         if !self.status_loaded {
             Some("Checking...")
+        } else if self.quarantine_incomplete() {
+            None
         } else if self.items.is_empty() {
             Some("Quarantine is empty. Threats Holdfast removes are kept here so you can undo a mistake.")
         } else {
@@ -678,13 +1018,154 @@ impl App {
         }
     }
 
+    fn effective_web_health(&self) -> Option<web::Health> {
+        if let Some((h, _)) = self.shared.web_status.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(*h);
+        }
+        self.web_health
+    }
+
+    fn shield_pill_states(&self) -> [ShieldPill; 5] {
+        if !self.status_loaded {
+            return [
+                ShieldPill { label: "Service", state: PillState::Checking, detail: "Checking Windows service status." },
+                ShieldPill { label: "AMSI", state: PillState::Checking, detail: "Checking AMSI registration." },
+                ShieldPill { label: "Web Shield", state: PillState::Checking, detail: "Checking Web Shield status." },
+                ShieldPill { label: "VPN", state: PillState::Checking, detail: "Checking WireGuard VPN status." },
+                ShieldPill { label: "Kernel Driver", state: PillState::Checking, detail: "Checking kernel minifilter registration." },
+            ];
+        }
+        let service_pill = if self.service_running {
+            ShieldPill {
+                label: "Service",
+                state: PillState::Installed,
+                detail: "Windows service is running, but this user session cannot verify its SYSTEM rules or quarantine.",
+            }
+        } else if self.service_installed {
+            ShieldPill {
+                label: "Service",
+                state: PillState::Degraded,
+                detail: "Windows service is installed but currently stopped.",
+            }
+        } else {
+            ShieldPill {
+                label: "Service",
+                state: PillState::Unavailable,
+                detail: "Windows service is not installed.",
+            }
+        };
+        let amsi_pill = if self.amsi_installed {
+            ShieldPill {
+                label: "AMSI",
+                state: PillState::Installed,
+                detail: "AMSI provider is registered in Windows; live loading in script hosts is not verified.",
+            }
+        } else {
+            ShieldPill {
+                label: "AMSI",
+                state: PillState::Unavailable,
+                detail: "AMSI script shield is not installed.",
+            }
+        };
+        let web_pill = if !self.web_enabled {
+            ShieldPill {
+                label: "Web Shield",
+                state: PillState::Unavailable,
+                detail: "System-wide DNS Web Shield is off.",
+            }
+        } else {
+            match self.effective_web_health() {
+                Some(web::Health::Active) => ShieldPill {
+                    label: "Web Shield",
+                    state: PillState::Active,
+                    detail: "DNS listener is active on 127.0.0.53 with blocked domains loaded.",
+                },
+                Some(web::Health::NoDomains) => ShieldPill {
+                    label: "Web Shield",
+                    state: PillState::Degraded,
+                    detail: "DNS listener answers on 127.0.0.53, but no domains are loaded so nothing is blocked.",
+                },
+                Some(web::Health::Down) => ShieldPill {
+                    label: "Web Shield",
+                    state: PillState::Degraded,
+                    detail: "Web Shield is configured, but nothing answers on 127.0.0.53.",
+                },
+                Some(web::Health::Disabled) => ShieldPill {
+                    label: "Web Shield",
+                    state: PillState::Unavailable,
+                    detail: "System-wide DNS Web Shield is off.",
+                },
+                None => ShieldPill {
+                    label: "Web Shield",
+                    state: PillState::Configured,
+                    detail: "Web Shield is configured; live DNS listener health has not been confirmed yet.",
+                },
+            }
+        };
+        let vpn_pill = match self.vpn.health {
+            vpn::VpnHealth::Active => ShieldPill {
+                label: "VPN",
+                state: PillState::Active,
+                detail: "WireGuard tunnel is running and the server answered.",
+            },
+            vpn::VpnHealth::RunningUnverified => ShieldPill {
+                label: "VPN",
+                state: PillState::Configured,
+                detail: "WireGuard tunnel service is running; run as administrator to confirm server handshake.",
+            },
+            vpn::VpnHealth::NoHandshake => ShieldPill {
+                label: "VPN",
+                state: PillState::Degraded,
+                detail: "WireGuard tunnel is running, but the server has not answered yet.",
+            },
+            vpn::VpnHealth::HandshakeError => ShieldPill {
+                label: "VPN",
+                state: PillState::Degraded,
+                detail: "WireGuard tunnel is running, but handshake status could not be checked.",
+            },
+            vpn::VpnHealth::StoppedWithError => ShieldPill {
+                label: "VPN",
+                state: PillState::Degraded,
+                detail: "WireGuard tunnel stopped with an error.",
+            },
+            vpn::VpnHealth::Transitioning => ShieldPill {
+                label: "VPN",
+                state: PillState::Configured,
+                detail: "WireGuard tunnel is turning on or off.",
+            },
+            vpn::VpnHealth::Configured => ShieldPill {
+                label: "VPN",
+                state: PillState::Configured,
+                detail: "WireGuard configuration is imported, but the tunnel is off.",
+            },
+            vpn::VpnHealth::NotConfigured | vpn::VpnHealth::ClientMissing | vpn::VpnHealth::Unavailable => ShieldPill {
+                label: "VPN",
+                state: PillState::Unavailable,
+                detail: "WireGuard VPN is not set up or status is unavailable.",
+            },
+        };
+        let driver_pill = if self.driver_installed {
+            ShieldPill {
+                label: "Kernel Driver",
+                state: PillState::Installed,
+                detail: "HoldfastMini service key is registered; active kernel port connection is not verified.",
+            }
+        } else {
+            ShieldPill {
+                label: "Kernel Driver",
+                state: PillState::Unavailable,
+                detail: "Stage 3 kernel minifilter is not installed.",
+            }
+        };
+        [service_pill, amsi_pill, web_pill, vpn_pill, driver_pill]
+    }
+
     fn shield_pills(&self, ui: &mut Ui) {
+        let pills = self.shield_pill_states();
         ui.horizontal_wrapped(|ui| {
-            pill(ui, "Service", self.status_loaded.then_some(self.service_running));
-            pill(ui, "AMSI", self.status_loaded.then_some(self.amsi_installed));
-            pill(ui, "Web Shield", self.status_loaded.then_some(self.web_enabled));
-            pill(ui, "VPN", self.status_loaded.then_some(self.vpn.running));
-            pill(ui, "Kernel Driver", self.status_loaded.then_some(self.driver_installed));
+            for item in pills {
+                pill(ui, item);
+            }
         });
     }
 
@@ -702,30 +1183,36 @@ impl App {
         if !self.status_loaded {
             return (SOFT, "Checking...", "Reading WireGuard VPN status.");
         }
-        if self.vpn.running {
-            let detail = if self.vpn.summary.is_empty() { "Connected" } else { self.vpn.summary.as_str() };
-            (SAFE, "VPN is connected", detail)
-        } else if !self.vpn.client_installed {
-            let detail = if self.vpn.summary.is_empty() {
-                "WireGuard for Windows is not installed."
-            } else {
-                self.vpn.summary.as_str()
-            };
-            (WARN, "WireGuard not installed", detail)
-        } else if !self.vpn.imported {
-            let detail = if self.vpn.summary.is_empty() {
-                "No WireGuard configuration imported."
-            } else {
-                self.vpn.summary.as_str()
-            };
-            (SOFT, "VPN not configured", detail)
-        } else {
-            let detail = if self.vpn.summary.is_empty() {
-                "Disconnected"
-            } else {
-                self.vpn.summary.as_str()
-            };
-            (SOFT, "VPN is disconnected", detail)
+        let detail_or = |fallback: &'static str| -> &str {
+            if self.vpn.summary.is_empty() { fallback } else { self.vpn.summary.as_str() }
+        };
+        match self.vpn.health {
+            vpn::VpnHealth::Active => (SAFE, "VPN is active", detail_or("Connected and server answered.")),
+            vpn::VpnHealth::RunningUnverified => (
+                INK,
+                "VPN tunnel running (unverified)",
+                detail_or("Tunnel service is running. Run as administrator to confirm whether the server answers."),
+            ),
+            vpn::VpnHealth::NoHandshake => (
+                WARN,
+                "VPN degraded (no server answer)",
+                detail_or("Tunnel is running, but the server has not answered yet."),
+            ),
+            vpn::VpnHealth::HandshakeError => (
+                WARN,
+                "VPN degraded (server check failed)",
+                detail_or("Tunnel is running, but WireGuard could not report handshake status."),
+            ),
+            vpn::VpnHealth::StoppedWithError => (
+                WARN,
+                "VPN degraded (stopped with error)",
+                detail_or("WireGuard stopped with an error."),
+            ),
+            vpn::VpnHealth::Transitioning => (INK, "VPN is changing state", detail_or("The VPN is turning on or off.")),
+            vpn::VpnHealth::ClientMissing => (WARN, "WireGuard not installed", detail_or("WireGuard for Windows is not installed.")),
+            vpn::VpnHealth::NotConfigured => (SOFT, "VPN not configured", detail_or("No WireGuard configuration imported.")),
+            vpn::VpnHealth::Configured => (SOFT, "VPN is disconnected", detail_or("Disconnected")),
+            vpn::VpnHealth::Unavailable => (WARN, "VPN status unavailable", detail_or("VPN status could not be read.")),
         }
     }
 
@@ -763,6 +1250,29 @@ impl App {
     fn dashboard_quarantine(&self) -> (Color32, String, String) {
         if !self.status_loaded {
             return (SOFT, "Checking...".into(), "Reading quarantine items.".into());
+        }
+        if let Some(problem) = self.quarantine_incomplete_message() {
+            let count = self.items.len();
+            let title = match (count, self.quarantine_unreadable) {
+                (0, 0) => "Quarantine unreadable".into(),
+                (0, 1) => "1 unreadable quarantine item".into(),
+                (0, u) => format!("{u} unreadable quarantine items"),
+                (1, 0) => "1 quarantined item (incomplete)".into(),
+                (n, 0) => format!("{n} quarantined items (incomplete)"),
+                (1, u) => format!("1 item, {u} unreadable"),
+                (n, u) => format!("{n} items, {u} unreadable"),
+            };
+            let detail = if let Some(latest) = self.items.iter().max_by_key(|i| i.time) {
+                format!(
+                    "{problem} Most recent readable: {} ({}, {})",
+                    latest.threat,
+                    latest.path.display(),
+                    ago(latest.time)
+                )
+            } else {
+                problem
+            };
+            return (WARN, title, detail);
         }
         if self.items.is_empty() {
             (SAFE, "0 items".into(), self.quarantine_empty_message().unwrap_or("Quarantine is empty.").into())
@@ -1040,13 +1550,66 @@ impl App {
         });
     }
 
+    fn web_shield_card_status(&self) -> (Color32, String) {
+        let probed = self.shared.web_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((health, text)) = probed {
+            return (web_health_color(health), text);
+        }
+        if !self.status_loaded {
+            return (SOFT, "Checking Web Shield status...".into());
+        }
+        if !self.web_enabled {
+            return (
+                SOFT,
+                format!("Off (command-line URL warnings only, {} domains loaded)", self.domain_count),
+            );
+        }
+        match self.web_health {
+            Some(web::Health::Active) => (
+                SAFE,
+                format!(
+                    "Web Shield is active: blocking listed domains on {} ({} domains loaded locally).",
+                    web::LISTEN_IP, self.domain_count
+                ),
+            ),
+            Some(web::Health::NoDomains) => (
+                WARN,
+                format!(
+                    "Web Shield is degraded: it answers on {}, but its domain list is empty, so nothing is blocked.",
+                    web::LISTEN_IP
+                ),
+            ),
+            Some(web::Health::Down) => (
+                WARN,
+                format!(
+                    "Web Shield is degraded: configured on, but nothing answers on {}. Press Check health to re-probe.",
+                    web::LISTEN_IP
+                ),
+            ),
+            Some(web::Health::Disabled) => (
+                SOFT,
+                format!("Off (command-line URL warnings only, {} domains loaded)", self.domain_count),
+            ),
+            None => (
+                INK,
+                format!(
+                    "Configured on ({} domains loaded; press Check health to probe {})",
+                    self.domain_count, web::LISTEN_IP
+                ),
+            ),
+        }
+    }
+
     fn shields_page(&mut self, ui: &mut Ui) {
         let busy = self.busy();
 
         card(ui, |ui| {
             ui.label(RichText::new("Tamper-Resistant Windows Service").size(18.0).strong());
             let (status_text, color) = match (self.service_installed, self.service_running) {
-                (true, true) => ("Running as SYSTEM. Non-admin malware cannot stop it.", SAFE),
+                (true, true) => (
+                    "Running as SYSTEM. Non-admin malware cannot stop it. This user session cannot verify its SYSTEM rules or quarantine.",
+                    INK,
+                ),
                 (true, false) => ("Installed, but currently stopped.", WARN),
                 (false, _) => ("Not installed. Only the per-user guard is available.", SOFT),
             };
@@ -1061,18 +1624,23 @@ impl App {
                         if ui.button("Reinstall / update service").clicked() {
                             self.start("Updating Holdfast service", |_| service::command("install-service", &[]));
                         }
-                        if ui.button("Remove service").clicked() {
-                            self.start("Removing Holdfast service", |_| service::command("uninstall-service", &[]));
+                        if ui.button("Remove service").on_hover_text(SERVICE_QUARANTINE_HINT).clicked() {
+                            self.start("Removing Holdfast service", |_| {
+                                service::command("uninstall-service", &[]).map(format_uninstall_service_message)
+                            });
                         }
                     }
                 });
             });
+            if self.service_installed {
+                ui.label(RichText::new(SERVICE_QUARANTINE_HINT).small().color(SOFT));
+            }
         });
 
         card(ui, |ui| {
             ui.label(RichText::new("AMSI In-Memory Script Shield").size(18.0).strong());
             let amsi_text = if self.amsi_status.is_empty() { "Checking AMSI shield status..." } else { self.amsi_status.as_str() };
-            ui.label(RichText::new(amsi_text).color(if self.amsi_installed { SAFE } else { SOFT }));
+            ui.label(RichText::new(amsi_text).color(if self.amsi_installed { INK } else { SOFT }));
             ui.add_enabled_ui(!busy, |ui| {
                 if self.amsi_installed {
                     if ui.button("Remove AMSI shield").clicked() {
@@ -1086,18 +1654,7 @@ impl App {
 
         card(ui, |ui| {
             ui.label(RichText::new("Web & Phishing Shield (System-Wide DNS)").size(18.0).strong());
-            let probed = self.shared.web_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (desc, color) = match probed {
-                Some((active, ref text)) => (text.clone(), if active { SAFE } else if self.web_enabled { WARN } else { SOFT }),
-                None => (
-                    format!(
-                        "{} ({} domains loaded; press Check health to probe 127.0.0.53)",
-                        if self.web_enabled { "Configured on" } else { "Off (command-line URL warnings only)" },
-                        self.domain_count
-                    ),
-                    if self.web_enabled { WARN } else { SOFT },
-                ),
-            };
+            let (color, desc) = self.web_shield_card_status();
             ui.label(RichText::new(desc).color(color));
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1106,26 +1663,32 @@ impl App {
                             let shared = self.shared.clone();
                             self.start("Disabling Web Shield", move |_| {
                                 let msg = web::disable()?;
-                                *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, web::status()));
+                                let (h, status_text) = web::status_with_health();
+                                *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((h, status_text));
                                 Ok(msg)
                             });
                         }
                     } else if ui.add(primary("Enable Web Shield (Admin)", SAFE)).clicked() {
                         let shared = self.shared.clone();
-                        self.start("Enabling Web Shield", move |_| {
-                            let msg = web::enable()?;
-                            let ok = web::is_listening();
-                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok, msg.clone()));
-                            Ok(msg)
+                        self.start_with_level("Enabling Web Shield", move |_| {
+                            let _ = web::enable()?;
+                            let (h, status_text) = web::status_with_health();
+                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((h, status_text.clone()));
+                            let level = if h == web::Health::Active { MessageLevel::Success } else { MessageLevel::Warning };
+                            Ok((level, status_text))
                         });
                     }
                     if ui.button("Check health").clicked() {
                         let shared = self.shared.clone();
-                        self.start("Checking Web Shield listener", move |_| {
-                            let ok = web::is_listening();
-                            let msg = web::status();
-                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok, msg.clone()));
-                            Ok(msg)
+                        self.start_with_level("Checking Web Shield listener", move |_| {
+                            let (h, msg) = web::status_with_health();
+                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((h, msg.clone()));
+                            let level = match h {
+                                web::Health::Active => MessageLevel::Success,
+                                web::Health::NoDomains | web::Health::Down => MessageLevel::Warning,
+                                web::Health::Disabled => MessageLevel::Success,
+                            };
+                            Ok((level, msg))
                         });
                     }
                 });
@@ -1253,7 +1816,7 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("Stage 3 Kernel Minifilter").size(18.0).strong());
             let driver_text = if self.driver_status.is_empty() { "Checking kernel minifilter status..." } else { self.driver_status.as_str() };
-            ui.label(RichText::new(driver_text).color(if self.driver_installed { SAFE } else { SOFT }));
+            ui.label(RichText::new(driver_text).color(if self.driver_installed { INK } else { SOFT }));
         });
     }
 
@@ -1295,6 +1858,7 @@ impl App {
     }
 
     fn lock_vault_now(&mut self) {
+        self.shared.clipboard.clear_now();
         if let Ok(mut slot) = self.shared.vault.lock() {
             slot.generation = slot.generation.wrapping_add(1);
             slot.unlocked = None;
@@ -1310,6 +1874,19 @@ impl App {
         self.revealed.clear();
         self.confirm_vault_delete = None;
         self.shared.clear_vault_draft.store(false, Ordering::Relaxed);
+    }
+
+    fn copy_secret_to_clipboard(&self, secret: &str, label: &str) {
+        match self.shared.clipboard.copy_secret(secret) {
+            Ok(_) => self.set_message(
+                MessageLevel::Success,
+                format!("{label} copied privately (excluded from clipboard history; clears in {} s if unchanged).", CLIPBOARD_SECRET_TTL.as_secs()),
+            ),
+            Err(e) => self.set_message(
+                MessageLevel::Error,
+                format!("Could not copy {label} privately to clipboard: {e}"),
+            ),
+        }
     }
 
     fn vault_page(&mut self, ui: &mut Ui) {
@@ -1333,13 +1910,12 @@ impl App {
                 if ui.button("Generate").clicked() {
                     match vault::generate_password(self.gen_len) {
                         Ok(pw) => self.generated = pw,
-                        Err(e) => *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, e)),
+                        Err(e) => self.set_message(MessageLevel::Error, e),
                     }
                 }
                 if !self.generated.is_empty() {
                     if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(self.generated.clone());
-                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, "Generated password copied to clipboard".into()));
+                        self.copy_secret_to_clipboard(&self.generated, "Generated password");
                     }
                     ui.label(RichText::new(&self.generated).monospace());
                 }
@@ -1368,7 +1944,7 @@ impl App {
                     ui.add_enabled_ui(!busy, |ui| {
                         if ui.add(primary("Create vault", SAFE)).clicked() {
                             if self.vault_pass != self.vault_confirm {
-                                *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "The two passphrases differ.".into()));
+                                self.set_message(MessageLevel::Error, "The two passphrases differ.");
                             } else {
                                 let master = ZeroString(self.vault_pass.clone());
                                 wipe_str(&mut self.vault_pass);
@@ -1426,7 +2002,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Lock vault").clicked() {
                         self.lock_vault_now();
-                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, "Vault locked.".into()));
+                        self.set_message(MessageLevel::Success, "Vault locked.");
                     }
                 });
             });
@@ -1456,7 +2032,7 @@ impl App {
                 });
                 if ui.add(primary("Save entry", SAFE)).clicked() {
                     if self.new_title.trim().is_empty() || self.new_pass.is_empty() {
-                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "Title and password are required.".into()));
+                        self.set_message(MessageLevel::Error, "Title and password are required.");
                     } else if let Ok(id) = vault::new_id() {
                         let entry = vault::Entry {
                             id,
@@ -1548,14 +2124,13 @@ impl App {
                             s.unlocked.as_ref()?.data.entries.iter().find(|e| e.id == id).map(|e| e.password.clone())
                         });
                         if let Some(mut pw) = pw {
-                            ui.ctx().copy_text(pw.clone());
+                            self.copy_secret_to_clipboard(&pw, &format!("Password for {title}"));
                             wipe_str(&mut pw);
-                            *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, format!("Copied password for {title}.")));
                         }
                     }
                     if !username.is_empty() && ui.button("Copy username").clicked() {
                         ui.ctx().copy_text(username.clone());
-                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, format!("Copied username for {title}.")));
+                        self.set_message(MessageLevel::Success, format!("Copied username for {title}."));
                     }
                     ui.add_enabled_ui(!busy, |ui| {
                         if self.confirm_vault_delete.as_deref() == Some(id.as_str()) {
@@ -1791,19 +2366,26 @@ impl App {
             }
         }
         *self.shared.message.lock().unwrap() = Some(if failed.is_empty() {
-            (false, format!("{} moved to quarantine", chosen.len()))
+            (MessageLevel::Success, format!("{} moved to quarantine", chosen.len()))
         } else {
-            (true, failed.join("\n"))
+            (MessageLevel::Error, failed.join("\n"))
         });
         self.invalidate_status();
     }
 
     fn quarantine_page(&mut self, ui: &mut Ui) {
-        if self.service_running {
+        if let Some(problem) = self.quarantine_incomplete_message() {
             card(ui, |ui| {
-                ui.label(RichText::new("The Windows service keeps its own SYSTEM quarantine vault separately for security. This list shows threats quarantined by your user account.").small().color(SOFT));
+                ui.label(RichText::new("Quarantine listing is incomplete").strong().color(WARN));
+                ui.add(egui::Label::new(RichText::new(problem).small().color(WARN)).wrap());
             });
         }
+        card(ui, |ui| {
+            if self.service_installed || self.service_running {
+                ui.label(RichText::new("Windows Service Quarantine").strong());
+            }
+            ui.add(egui::Label::new(RichText::new(SERVICE_QUARANTINE_HINT).small().color(SOFT)).wrap());
+        });
         if let Some(msg) = self.quarantine_empty_message() {
             card(ui, |ui| ui.label(msg));
         }
@@ -1832,8 +2414,8 @@ impl App {
                     }
                     if let Some(r) = result {
                         *self.shared.message.lock().unwrap() = Some(match r {
-                            Ok(s) => (false, s.into()),
-                            Err(e) => (true, e.to_string()),
+                            Ok(s) => (MessageLevel::Success, s.into()),
+                            Err(e) => (MessageLevel::Error, e.to_string()),
                         });
                         self.invalidate_status();
                     }
@@ -1920,8 +2502,8 @@ impl eframe::App for App {
                     ui.label(task);
                 });
             }
-            if let Some((bad, text)) = self.shared.message.lock().unwrap().as_ref().filter(|m| !m.1.is_empty()) {
-                ui.label(RichText::new(text).color(if *bad { ALERT } else { SAFE }));
+            if let Some((level, text)) = self.shared.message.lock().unwrap().as_ref().filter(|m| !m.1.is_empty()) {
+                ui.label(RichText::new(text).color(level.color()));
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Home => self.home(ui),
@@ -1966,7 +2548,13 @@ mod tests {
             release_rx.recv().unwrap();
             StatusSnapshot {
                 protected: true,
-                vpn: vpn::VpnView { client_installed: true, imported: true, running: true, summary: "Connected".into() },
+                vpn: vpn::VpnView {
+                    client_installed: true,
+                    imported: true,
+                    running: true,
+                    health: vpn::VpnHealth::Active,
+                    summary: "Connected".into(),
+                },
                 vault_exists: true,
                 events: vec![store::Event { time: 42, kind: "info".into(), text: "background event".into() }],
                 items: vec![q_item],
@@ -2013,7 +2601,13 @@ mod tests {
         assert!(app.refresh_with(None, move |_, _| {
             StatusSnapshot {
                 protected: true,
-                vpn: vpn::VpnView { client_installed: true, imported: true, running: true, summary: "Connected".into() },
+                vpn: vpn::VpnView {
+                    client_installed: true,
+                    imported: true,
+                    running: true,
+                    health: vpn::VpnHealth::Active,
+                    summary: "Connected".into(),
+                },
                 vault_exists: true,
                 events: vec![store::Event { time: 42, kind: "info".into(), text: "background event".into() }],
                 items: vec![q_item2],
@@ -2135,6 +2729,7 @@ mod tests {
                 client_installed: true,
                 imported: true,
                 running: true,
+                health: vpn::VpnHealth::Active,
                 summary: "Connected via holdfast".into(),
             },
             vault_exists: true,
@@ -2177,7 +2772,8 @@ mod tests {
         assert_eq!(loaded.last_scan_title, "Quick scan: 1 item found");
         assert_eq!(loaded.quarantine_title, "2 quarantined items");
         assert!(loaded.quarantine_detail.contains("NewThreat"), "expected newest item, got {}", loaded.quarantine_detail);
-        assert_eq!(loaded.vpn_title, "VPN is connected");
+        assert_eq!(loaded.vpn_title, "VPN is active");
+        assert_eq!(loaded.vpn_color, SAFE);
         assert_eq!(loaded.vpn_detail, "Connected via holdfast");
         assert_eq!(loaded.vault_state, VaultViewState::Locked);
         assert_eq!(loaded.vault_title, "Locked");
@@ -2231,6 +2827,7 @@ mod tests {
                 client_installed: true,
                 imported: true,
                 running: true,
+                health: vpn::VpnHealth::Active,
                 summary: "Stale VPN".into(),
             },
             vault_exists: true,
@@ -2267,6 +2864,7 @@ mod tests {
                 client_installed: true,
                 imported: true,
                 running: true,
+                health: vpn::VpnHealth::Active,
                 summary: "Tunnel A".into(),
             },
             vault_exists: true,
@@ -2296,6 +2894,7 @@ mod tests {
                 client_installed: true,
                 imported: true,
                 running: false,
+                health: vpn::VpnHealth::Configured,
                 summary: "Stale Disconnected".into(),
             },
             vault_exists: false,
@@ -2313,7 +2912,7 @@ mod tests {
         assert_eq!(after_stale.last_scan_title, "Quick scan: No threats found");
         assert_eq!(after_stale.quarantine_title, "1 quarantined item");
         assert!(after_stale.quarantine_detail.contains("FreshThreat"));
-        assert_eq!(after_stale.vpn_title, "VPN is connected");
+        assert_eq!(after_stale.vpn_title, "VPN is active");
         assert_eq!(after_stale.vpn_detail, "Tunnel A");
         assert_eq!(after_stale.vault_state, VaultViewState::Locked);
         assert_eq!(after_stale.startup_title, "1 active startup item");
@@ -2329,6 +2928,7 @@ mod tests {
                 client_installed: true,
                 imported: true,
                 running: false,
+                health: vpn::VpnHealth::Configured,
                 summary: "Disconnected cleanly".into(),
             },
             vault_exists: false,
@@ -2346,5 +2946,253 @@ mod tests {
         assert_eq!(after_fresh.vpn_detail, "Disconnected cleanly");
         assert_eq!(after_fresh.vault_state, VaultViewState::Create);
         assert_eq!(after_fresh.startup_title, "0 active startup items");
+    }
+
+    #[test]
+    fn dashboard_pills_distinguish_states_and_reserve_green_for_active() {
+        let mut app = App::new(Page::Dashboard);
+        // Registration, configuration, and unverified service states must NEVER turn green (SAFE).
+        app.apply_snapshot(StatusSnapshot {
+            service_installed: true,
+            service_running: true,
+            amsi_installed: true,
+            driver_installed: true,
+            web_enabled: true,
+            web_health: None,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                health: vpn::VpnHealth::RunningUnverified,
+                summary: "Running unverified".into(),
+            },
+            ..Default::default()
+        });
+        let pills = app.shield_pill_states();
+        assert_eq!(pills[0].state, PillState::Installed);
+        assert_eq!(pills[1].state, PillState::Installed);
+        assert_eq!(pills[2].state, PillState::Configured);
+        assert_eq!(pills[3].state, PillState::Configured);
+        assert_eq!(pills[4].state, PillState::Installed);
+        for p in pills {
+            assert_ne!(p.state.style().0, SAFE, "pill {} must not be green without verified active health", p.label);
+        }
+        let (vpn_color, vpn_title, _) = app.vpn_status_banner();
+        assert_ne!(vpn_color, SAFE, "unverified VPN service must not show green");
+        assert!(vpn_title.contains("unverified"));
+
+        // Degraded states show Degraded (WARN) and unavailable states show Unavailable (SOFT).
+        app.apply_snapshot(StatusSnapshot {
+            service_installed: true,
+            service_running: false,
+            amsi_installed: false,
+            driver_installed: false,
+            web_enabled: true,
+            web_health: Some(web::Health::Down),
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                health: vpn::VpnHealth::NoHandshake,
+                summary: "No handshake".into(),
+            },
+            ..Default::default()
+        });
+        let pills = app.shield_pill_states();
+        assert_eq!(pills[0].state, PillState::Degraded);
+        assert_eq!(pills[1].state, PillState::Unavailable);
+        assert_eq!(pills[2].state, PillState::Degraded);
+        assert_eq!(pills[3].state, PillState::Degraded);
+        assert_eq!(pills[4].state, PillState::Unavailable);
+        assert_eq!(app.vpn_status_banner().0, WARN);
+
+        // Only genuinely confirmed Active Web Shield and Active VPN turn green (SAFE).
+        app.apply_snapshot(StatusSnapshot {
+            web_enabled: true,
+            web_health: Some(web::Health::Active),
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                health: vpn::VpnHealth::Active,
+                summary: "Server answered".into(),
+            },
+            ..Default::default()
+        });
+        let pills = app.shield_pill_states();
+        assert_eq!(pills[2].state, PillState::Active);
+        assert_eq!(pills[2].state.style().0, SAFE);
+        assert_eq!(pills[3].state, PillState::Active);
+        assert_eq!(pills[3].state.style().0, SAFE);
+    }
+
+    #[test]
+    fn web_shield_no_domains_is_degraded_never_green() {
+        let mut app = App::new(Page::Shields);
+        app.apply_snapshot(StatusSnapshot {
+            web_enabled: true,
+            web_health: Some(web::Health::NoDomains),
+            domain_count: 0,
+            ..Default::default()
+        });
+        let pills = app.shield_pill_states();
+        assert_eq!(pills[2].state, PillState::Degraded);
+        assert_ne!(pills[2].state.style().0, SAFE);
+        let (card_color, card_text) = app.web_shield_card_status();
+        assert_eq!(card_color, WARN);
+        assert!(card_text.contains("empty") || card_text.contains("degraded"));
+
+        // Manual probe returning NoDomains also stays WARN, never SAFE.
+        *app.shared.web_status.lock().unwrap() = Some((web::Health::NoDomains, "Web Shield is degraded: empty list".into()));
+        let (probed_color, _) = app.web_shield_card_status();
+        assert_eq!(probed_color, WARN);
+
+        // Only Health::Active turns green.
+        *app.shared.web_status.lock().unwrap() = Some((web::Health::Active, "Web Shield is active".into()));
+        assert_eq!(app.web_shield_card_status().0, SAFE);
+        assert_eq!(app.shield_pill_states()[2].state, PillState::Active);
+    }
+
+    #[test]
+    fn service_quarantine_commands_are_surfaced_on_quarantine_and_uninstall() {
+        assert!(SERVICE_QUARANTINE_HINT.contains("holdfast quarantine --service"));
+        assert!(SERVICE_QUARANTINE_HINT.contains("holdfast restore --service"));
+        let uninstall = format_uninstall_service_message("The Holdfast service was removed. Files it quarantined were kept.".into());
+        assert!(uninstall.contains("holdfast quarantine --service"), "{uninstall}");
+        assert!(uninstall.contains("holdfast restore --service"), "{uninstall}");
+    }
+
+    #[test]
+    fn incomplete_quarantine_listing_is_never_shown_green_or_empty() {
+        let mut app = App::new(Page::Dashboard);
+        // Zero readable items + 2 unreadable items must NOT show green or "Quarantine is empty".
+        app.apply_snapshot(StatusSnapshot {
+            items: vec![],
+            quarantine_unreadable: 2,
+            quarantine_error: None,
+            ..Default::default()
+        });
+        assert!(app.quarantine_incomplete());
+        assert!(app.quarantine_empty_message().is_none(), "must not claim quarantine is empty");
+        assert!(app.quarantine_tab_label().contains("2 unreadable"), "got {}", app.quarantine_tab_label());
+        let (color, title, detail) = app.dashboard_quarantine();
+        assert_ne!(color, SAFE, "incomplete quarantine must never be green");
+        assert_eq!(color, WARN);
+        assert!(title.contains("2 unreadable"), "{title}");
+        assert!(detail.contains("2 quarantined items"), "{detail}");
+
+        // Directory error with 0 readable items must also NOT show green or empty.
+        app.apply_snapshot(StatusSnapshot {
+            items: vec![],
+            quarantine_unreadable: 0,
+            quarantine_error: Some("access denied".into()),
+            ..Default::default()
+        });
+        let (color, title, detail) = app.dashboard_quarantine();
+        assert_eq!(color, WARN);
+        assert_eq!(title, "Quarantine unreadable");
+        assert!(detail.contains("access denied"), "{detail}");
+        assert!(app.quarantine_tab_label().contains("incomplete"), "got {}", app.quarantine_tab_label());
+        assert!(app.quarantine_empty_message().is_none());
+
+        // Readable items alongside unreadable entries surface both counts.
+        app.apply_snapshot(StatusSnapshot {
+            items: vec![make_quarantine_item("q1", r"C:\Temp\a.bin", "ThreatA", 100)],
+            quarantine_unreadable: 1,
+            quarantine_error: None,
+            ..Default::default()
+        });
+        let (color, title, detail) = app.dashboard_quarantine();
+        assert_eq!(color, WARN);
+        assert!(title.contains("1 item") && title.contains("1 unreadable"), "{title}");
+        assert!(detail.contains("ThreatA") && detail.contains("1 quarantined item"), "{detail}");
+    }
+
+    #[derive(Default)]
+    struct FakeClipboardState {
+        seq: u32,
+        content: Option<String>,
+        writes: usize,
+        clears: usize,
+    }
+
+    struct FakeClipboard(Mutex<FakeClipboardState>);
+
+    impl FakeClipboard {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(FakeClipboardState::default())))
+        }
+
+        fn external_copy(&self, text: &str) {
+            let mut s = self.0.lock().unwrap();
+            s.seq += 1;
+            s.content = Some(text.into());
+        }
+    }
+
+    impl ClipboardBackend for FakeClipboard {
+        fn write_private_secret(&self, secret: &str) -> io::Result<u32> {
+            let mut s = self.0.lock().unwrap();
+            s.seq += 1;
+            s.writes += 1;
+            s.content = Some(secret.into());
+            Ok(s.seq)
+        }
+
+        fn clear_if_unchanged(&self, expected_seq: u32) -> io::Result<bool> {
+            let mut s = self.0.lock().unwrap();
+            if s.seq == expected_seq {
+                s.seq += 1;
+                s.clears += 1;
+                s.content = None;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    #[test]
+    fn private_clipboard_expires_unchanged_secret_and_preserves_changed_clipboard() {
+        // Verify real Windows privacy format registration works on this host (read-only atom lookup).
+        let (exclude_fmt, history_fmt, cloud_fmt) = register_privacy_formats().unwrap();
+        assert!(exclude_fmt >= 0xC000 && history_fmt >= 0xC000 && cloud_fmt >= 0xC000);
+        assert!(exclude_fmt != history_fmt && history_fmt != cloud_fmt);
+
+        // Verify the private clipboard payload includes CF_UNICODETEXT (null-terminated UTF-16LE) plus all 3 privacy formats.
+        let entries = build_private_clipboard_entries("P@ss!", exclude_fmt, history_fmt, cloud_fmt);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].0, CF_UNICODETEXT);
+        let expected_utf16: Vec<u8> = "P@ss!".encode_utf16().chain([0u16]).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(entries[0].1, expected_utf16);
+        assert_eq!(entries[1], (exclude_fmt, 1u32.to_le_bytes().to_vec()));
+        assert_eq!(entries[2], (history_fmt, 0u32.to_le_bytes().to_vec()));
+        assert_eq!(entries[3], (cloud_fmt, 0u32.to_le_bytes().to_vec()));
+
+        // Unchanged secret is cleared after TTL.
+        let fake = FakeClipboard::new();
+        let cb = SecretClipboard::default();
+        cb.copy_secret_with(fake.clone(), "top-secret-1", Duration::from_millis(40)).unwrap();
+        assert_eq!(fake.0.lock().unwrap().content.as_deref(), Some("top-secret-1"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fake.0.lock().unwrap().content.is_some() {
+            assert!(Instant::now() < deadline, "unchanged secret was never cleared after timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fake.0.lock().unwrap().clears, 1);
+
+        // If user copies something else before TTL expires, timer does NOT clear the new clipboard content.
+        cb.copy_secret_with(fake.clone(), "top-secret-2", Duration::from_millis(60)).unwrap();
+        fake.external_copy("user-copied-note");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(fake.0.lock().unwrap().content.as_deref(), Some("user-copied-note"));
+        assert_eq!(fake.0.lock().unwrap().clears, 1);
+
+        // Manual clear_now (on vault lock / app exit) clears an unchanged secret immediately.
+        cb.copy_secret_with(fake.clone(), "top-secret-3", Duration::from_secs(60)).unwrap();
+        assert_eq!(fake.0.lock().unwrap().content.as_deref(), Some("top-secret-3"));
+        cb.clear_now_with(&*fake);
+        assert!(fake.0.lock().unwrap().content.is_none());
+        assert_eq!(fake.0.lock().unwrap().clears, 2);
     }
 }

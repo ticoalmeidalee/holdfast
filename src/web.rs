@@ -151,10 +151,14 @@ pub fn command(args: &[String]) -> Result<String, String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Health {
+pub enum Health {
+    /// System-wide Web Shield is not configured on network adapters.
+    Disabled,
+    /// Configured and Holdfast's DNS listener answers with a non-empty domain list.
     Active,
     /// Holdfast answers, but has no domains to block.
     NoDomains,
+    /// Configured, but Holdfast's DNS listener is not answering.
     Down,
 }
 
@@ -177,22 +181,34 @@ fn probe(addr: &str) -> Health {
     }
 }
 
-/// True when Holdfast's own DNS listener answers right now, whatever the settings say.
-pub fn is_listening() -> bool {
-    probe(LISTEN_ADDR) != Health::Down
+/// Complete Web Shield health: `Disabled` when off, otherwise the live probe result.
+pub fn health() -> Health {
+    if !is_enabled() {
+        return Health::Disabled;
+    }
+    probe(LISTEN_ADDR)
+}
+
+pub fn status_with_health() -> (Health, String) {
+    let h = health();
+    let text = match h {
+        Health::Disabled => {
+            let count = load_domains().len();
+            format!("Web Shield is off (URL warnings only, {count} domains loaded). Run holdfast web enable to block across browsers.")
+        }
+        _ => describe(h),
+    };
+    (h, text)
 }
 
 pub fn status() -> String {
-    if is_enabled() {
-        return describe(probe(LISTEN_ADDR));
-    }
-    let count = load_domains().len();
-    format!("Web Shield is off (URL warnings only, {count} domains loaded). Run holdfast web enable to block across browsers.")
+    status_with_health().1
 }
 
-/// Says how a configured shield is really doing.
+/// Says how a shield in this health state is really doing.
 fn describe(health: Health) -> String {
     match health {
+        Health::Disabled => "Web Shield is off.".into(),
         Health::Active => format!("Web Shield is active: blocking listed domains on {LISTEN_IP}, with {FALLBACK_DNS} as fallback."),
         Health::NoDomains => format!(
             "Web Shield is degraded: it answers on {LISTEN_IP}, but its domain list is empty, so nothing is blocked until protection downloads one."
@@ -212,7 +228,7 @@ pub fn enable() -> Result<String, String> {
     }
     // Running protection picks the change up within a second or two.
     for _ in 0..15 {
-        if is_listening() {
+        if probe(LISTEN_ADDR) != Health::Down {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -912,5 +928,22 @@ mod tests {
         for health in [Health::NoDomains, Health::Down] {
             assert!(describe(health).contains("degraded") && !describe(health).contains("active"));
         }
+        assert!(describe(Health::Disabled).contains("off") && !describe(Health::Disabled).contains("active"));
+    }
+
+    #[test]
+    fn empty_domain_listener_is_not_active_health() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut buf).unwrap();
+            let reply = handle_dns_packet(&buf[..n], &Domains::default(), |_, _| None, |_, _| {}).unwrap();
+            server.send_to(&reply, peer).unwrap();
+        });
+        let h = probe(&addr);
+        thread.join().unwrap();
+        assert_eq!(h, Health::NoDomains);
+        assert_ne!(h, Health::Active);
     }
 }
