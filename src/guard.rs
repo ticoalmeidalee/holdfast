@@ -97,7 +97,27 @@ fn may_stop(path: &Path) -> bool {
     true
 }
 
+fn defer_to_service(service: bool, running: impl FnOnce() -> bool) -> bool {
+    // The user guard stands by while SYSTEM owns file and process responses.
+    !service && running()
+}
+
+fn refresh(roots: &[(PathBuf, bool)], planted: &mut Vec<PathBuf>) {
+    let folders: HashSet<_> = roots.iter().flat_map(|(root, profiles)| ransom::folders(root, *profiles)).collect();
+    planted.retain(|p| p.parent().is_some_and(|dir| folders.contains(dir)));
+    for path in folders.iter().flat_map(|dir| ransom::plant(dir)) {
+        // A changed decoy must stay armed until the queued tamper check sees it.
+        if !planted.contains(&path) {
+            planted.push(path);
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
+    run_as(false)
+}
+
+pub fn run_as(service: bool) -> Result<(), String> {
     let lock = File::create(lock_path()).map_err(|e| e.to_string())?;
     if lock.try_lock().is_err() {
         return Ok(()); // already running
@@ -109,29 +129,26 @@ pub fn run() -> Result<(), String> {
     // Watch before anything slow, so files that arrive during startup are not missed.
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).map_err(|e| e.to_string())?;
-    let mut watched = 0;
-    let mut canaries = Vec::new();
+    let mut watched = Vec::new();
     let profiles = win::known_folder(&FOLDERID_UserProfiles).ok();
     for root in watch_roots() {
         match watcher.watch(&root, RecursiveMode::Recursive) {
             Ok(()) => {
-                watched += 1;
-                let folders = ransom::folders(&root, profiles.as_ref() == Some(&root));
-                canaries.extend(folders.iter().flat_map(|f| ransom::plant(f)));
+                watched.push((root.clone(), profiles.as_ref() == Some(&root)));
             }
             Err(e) => store::log_event("warning", format!("Cannot watch {}: {e}", root.display())),
         }
     }
-    if watched == 0 {
+    if watched.is_empty() {
         return Err("no folder could be watched".into());
     }
     store::log_event("info", "Protection is on");
 
     let shared = engine.clone();
-    std::thread::spawn(move || watch_processes(&shared));
+    std::thread::spawn(move || watch_processes(&shared, service));
     let shared = engine.clone();
     std::thread::spawn(move || keep_updated(&shared));
-    watch_files(&engine, &rx, canaries);
+    watch_files(&engine, &rx, &watched, service);
     clam::stop();
     store::log_event("info", "Protection is off");
     Ok(())
@@ -228,23 +245,43 @@ struct Pending {
     tries: u32,
 }
 
-fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event>>, canaries: Vec<PathBuf>) {
+fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event>>, roots: &[(PathBuf, bool)], service: bool) {
     const SETTLE: Duration = Duration::from_millis(300);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().expect("guard threads");
     let own = store::data_dir();
-    let canaries = Arc::new(Mutex::new(canaries));
+    let canaries = Arc::new(Mutex::new(Vec::new()));
+    let mut next_refresh = Instant::now();
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
     let (retry_tx, retry_rx) = mpsc::channel();
     while !stop_path().exists() {
-        let mut next = rx.recv_timeout(Duration::from_millis(100)).ok();
-        while let Some(event) = next {
+        if defer_to_service(service, crate::service::running) {
+            pending.clear();
+            for _ in rx.try_iter().take(4096) {}
+            for _ in retry_rx.try_iter() {}
+            next_refresh = Instant::now();
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if Instant::now() >= next_refresh {
+            refresh(roots, &mut canaries.lock().unwrap());
+            next_refresh = Instant::now() + Duration::from_secs(300);
+        }
+        let first = rx.recv_timeout(Duration::from_millis(100)).ok();
+        for event in first.into_iter().chain(rx.try_iter()).take(4096) {
             match event {
                 Ok(e) => {
                     if e.need_rescan() {
                         // Windows dropped events under heavy load, so look at the usual landing spots again.
                         store::log_event("warning", "Too many file changes at once, checking key folders again");
-                        let landing = scan::quick_targets().into_iter().filter(|p| may_stop(p));
-                        for f in landing.flat_map(|t| walkdir::WalkDir::new(t).max_depth(scan::QUICK_DEPTH).into_iter().flatten()) {
+                        let landing = scan::quick_targets().into_iter().filter(|p| {
+                            may_stop(p) && roots.iter().any(|(root, _)| win::starts_with_ignore_case(p, root))
+                        });
+                        for f in landing.flat_map(|t| {
+                            // A huge Temp must not delay rechecking the next profile's Startup.
+                            let limit = if t.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Temp")) { 4096 } else { usize::MAX };
+                            walkdir::WalkDir::new(t).max_depth(scan::QUICK_DEPTH).into_iter()
+                                .take(limit).flatten().filter(|e| e.file_type().is_file())
+                        }) {
                             pending.entry(f.into_path()).or_insert(Pending { due: Instant::now(), tries: 0 });
                         }
                         // Mass encryption causes this overload. A missing decoy may just have been deleted by the user.
@@ -261,7 +298,6 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
                 }
                 Err(e) => store::log_event("warning", format!("File watching problem: {e}")),
             }
-            next = rx.try_recv().ok();
         }
         for (path, p) in retry_rx.try_iter() {
             pending.entry(path).or_insert(p);
@@ -388,11 +424,16 @@ struct Memory {
     reported: Mutex<HashSet<String>>,
 }
 
-fn watch_processes(engine: &Shared) {
+fn watch_processes(engine: &Shared, service: bool) {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("process threads");
     let mut seen: HashSet<u32> = HashSet::new();
     let memory: Arc<Memory> = Arc::default();
     loop {
+        if defer_to_service(service, crate::service::running) {
+            seen.clear();
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         let ids: HashSet<u32> = win::process_ids().into_iter().collect();
         for &pid in ids.difference(&seen).filter(|&&p| p != std::process::id()) {
             // Opened right away, so the id still belongs to this program when the check ends.
@@ -502,6 +543,33 @@ fn report_fileless(host: &str, command: &str, memory: &Memory) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guard_regression_service_owns_protection_only_while_running() {
+        assert!(defer_to_service(false, || true));
+        assert!(!defer_to_service(true, || true));
+        assert!(!defer_to_service(false, || false));
+    }
+
+    #[test]
+    fn guard_regression_refresh_adds_profiles_without_disarming_changed_decoys() {
+        let users = std::env::temp_dir().join(format!("hf-refresh-{}", std::process::id()));
+        let roots = [(users.clone(), true)];
+        let mut planted = Vec::new();
+        fs::create_dir_all(users.join(r"ann\Documents")).unwrap();
+        refresh(&roots, &mut planted);
+        let changed = users.join(r"ann\Documents\passwords.txt");
+        assert!(planted.contains(&changed));
+        fs::write(&changed, "changed").unwrap();
+        fs::create_dir_all(users.join(r"bob\Desktop")).unwrap();
+        refresh(&roots, &mut planted);
+        refresh(&roots, &mut planted);
+        assert!(planted.contains(&changed));
+        assert!(ransom::is_tampered(&changed).unwrap());
+        assert!(planted.contains(&users.join(r"bob\Desktop\passwords.txt")));
+        assert_eq!(planted.len(), 6);
+        fs::remove_dir_all(users).unwrap();
+    }
+
     #[test]
     fn nothing_is_stopped_unless_one_program_fits() {
         let (a, b) = (Path::new("a.exe"), Path::new("b.exe"));

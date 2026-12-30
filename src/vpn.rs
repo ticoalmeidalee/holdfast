@@ -27,6 +27,16 @@ const SERVICE: &str = "WireGuardTunnel$holdfast";
 const ELEVATED: &str = "--elevated";
 const USAGE: &str = "use holdfast vpn import <file>, connect, disconnect or status";
 
+/// Windows keeps this bit free for applications. It marks results that Holdfast worked out itself, so that an error from
+/// Windows with the same number cannot pass for one of them, not even as the exit code of the elevated copy.
+const OWN: u32 = 1 << 29;
+const STOPPED_EARLY: u32 = OWN | ERROR_PROCESS_ABORTED;
+const TOO_SLOW: u32 = OWN | ERROR_SERVICE_REQUEST_TIMEOUT;
+const NOT_REMOVED: u32 = OWN | ERROR_SERVICE_EXISTS;
+const NO_ANSWER: u32 = OWN | WAIT_TIMEOUT;
+const ANSWER_UNKNOWN: u32 = OWN | ERROR_READ_FAULT;
+const NOT_CONFIRMED: u32 = OWN | ERROR_SERVICE_NOT_ACTIVE;
+
 /// Returns what to tell the user. Asks for administrator rights when a change needs them.
 pub fn command(args: &[String]) -> Result<String, String> {
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -35,8 +45,8 @@ pub fn command(args: &[String]) -> Result<String, String> {
         args.pop();
         let code = work(&args).map_or_else(
             |e| {
-                store::log_event("warning", format!("VPN {} failed: {e}", args.first().unwrap_or(&"")));
-                e.raw_os_error().unwrap_or(ERROR_GEN_FAILURE as i32)
+                store::log_event("warning", format!("VPN {} failed: {}", args.first().unwrap_or(&""), plain(&e)));
+                exit_code(&e)
             },
             |_| 0,
         );
@@ -84,10 +94,10 @@ pub fn command(args: &[String]) -> Result<String, String> {
 fn connected(result: io::Result<()>) -> Result<String, String> {
     match result {
         Ok(()) => Ok("The VPN is on, and the server answered. It comes back after a restart until you disconnect.".into()),
-        Err(e) if is_error(&e, WAIT_TIMEOUT) => Ok("The VPN is on, but the server has not answered yet. \
+        Err(e) if is_error(&e, NO_ANSWER) => Ok("The VPN is on, but the server has not answered yet. \
             If the internet does not work, run holdfast vpn disconnect and check the configuration."
             .into()),
-        Err(e) if is_error(&e, ERROR_READ_FAULT) => Ok("The VPN is on, but WireGuard could not say whether the server answers. \
+        Err(e) if is_error(&e, ANSWER_UNKNOWN) => Ok("The VPN is on, but WireGuard could not say whether the server answers. \
             Holdfast's activity list has the details."
             .into()),
         Err(e) => Err(explain(&e)),
@@ -104,8 +114,6 @@ fn change(args: &[&str]) -> io::Result<()> {
 
 /// The part that needs administrator rights.
 fn work(args: &[&str]) -> io::Result<()> {
-    let pause = || std::thread::sleep(Duration::from_millis(100));
-    let run = |args: &[&OsStr]| run_client("wireguard.exe", args).map(|_| ());
     let log = |text| store::log_event("warning", text);
     match args {
         ["import", file] => {
@@ -113,22 +121,71 @@ fn work(args: &[&str]) -> io::Result<()> {
             save_config(&config_path().map_err(io::Error::other)?, &text)
         }
         ["connect"] => {
-            turn_on(&config_path().map_err(io::Error::other)?, run, tunnel_state, pause, log)?;
-            wait_for_server(handshake, run, tunnel_state, pause, log)
+            connect(&config_path().map_err(io::Error::other)?, run_wireguard, tunnel_state, pause, log)?;
+            wait_for_server(handshake, run_wireguard, tunnel_state, pause, log)
         }
-        ["disconnect"] => turn_off(run, tunnel_state, pause),
+        ["disconnect"] => turn_off(run_wireguard, tunnel_state, pause),
         _ => Err(io::Error::other(USAGE)),
     }
 }
 
+fn pause() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Turns the VPN off and deletes the stored configuration. Needs administrator rights.
+/// A failed first step does not stop the second, and the error names everything that is left.
+pub fn uninstall_cleanup() -> io::Result<()> {
+    remove_all(&config_path().map_err(io::Error::other)?, run_wireguard, tunnel_state, pause)
+}
+
+fn remove_all(
+    config: &Path,
+    run: impl Fn(&[&OsStr]) -> io::Result<()>,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    pause: impl Fn(),
+) -> io::Result<()> {
+    let dir = config.parent().unwrap();
+    let mut left = Vec::new();
+    if let Err(e) = turn_off(run, state, pause) {
+        left.push(format!("the VPN could not be turned off: {}", plain(&e)));
+    }
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            left.push(format!("{} with the VPN's private key could not be deleted: {e}", dir.display()));
+        }
+        _ => {}
+    }
+    if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) }
+}
+
+const NOT_SAVED: &str = "the configuration was not saved. Delete that folder as administrator and import again";
+const NOT_TURNED_ON: &str = "the VPN was not turned on. Delete that folder as administrator and import the configuration again";
+
 fn save_config(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().unwrap();
+    let parent = dir.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    // Whoever owns the parent folder could swap the one inside it between the steps below.
+    check_owner(parent, NOT_SAVED)?;
     std::fs::create_dir_all(dir)?;
     // Before the file exists, so the private key is never readable by other users.
     lock_folder(dir)?;
     // After locking, when nobody else can take the folder over any more.
-    check_owner(dir)?;
+    check_owner(dir, NOT_SAVED)?;
     store::write_atomic(path, text.as_bytes())
+}
+
+/// WireGuard runs the configuration as SYSTEM, so its folder must still belong to Windows.
+fn connect(
+    config: &Path,
+    run: impl Fn(&[&OsStr]) -> io::Result<()>,
+    state: impl Fn() -> io::Result<Option<u32>>,
+    pause: impl Fn(),
+    log: impl Fn(String),
+) -> io::Result<()> {
+    check_owner(config.parent().unwrap(), NOT_TURNED_ON)?;
+    turn_on(config, run, state, pause, log)
 }
 
 fn turn_on(
@@ -148,11 +205,11 @@ fn turn_on(
         for _ in 0..300 {
             match state()? {
                 Some(SERVICE_RUNNING) => return Ok(()),
-                None | Some(SERVICE_STOPPED) => return Err(os_error(ERROR_PROCESS_ABORTED)),
+                None | Some(SERVICE_STOPPED) => return Err(os_error(STOPPED_EARLY)),
                 _ => pause(),
             }
         }
-        Err(os_error(ERROR_SERVICE_REQUEST_TIMEOUT))
+        Err(os_error(TOO_SLOW))
     })();
     result.map_err(|e| clean_up(e, run, state, pause, log))
 }
@@ -179,8 +236,8 @@ fn clean_up(
     }
     let why = removed.map_or_else(|e| e.to_string(), |()| "Windows still lists it".into());
     // Logged here, because only an error code gets back from the elevated copy.
-    log(format!("The VPN failed ({cause}), and its tunnel could not be removed: {why}"));
-    os_error(ERROR_SERVICE_EXISTS)
+    log(format!("The VPN failed ({}), and its tunnel could not be removed: {why}", plain(&cause)));
+    os_error(NOT_REMOVED)
 }
 
 /// WireGuard reports a running tunnel even when the server is wrong or down.
@@ -198,22 +255,22 @@ fn wait_for_server(
         match seen {
             (Ok(Some(_)), Ok(Some(SERVICE_RUNNING))) => return Ok(()),
             (_, Ok(None | Some(SERVICE_STOPPED))) => {
-                return Err(clean_up(os_error(ERROR_PROCESS_ABORTED), run, state, pause, log));
+                return Err(clean_up(os_error(STOPPED_EARLY), run, state, pause, log));
             }
             _ => pause(),
         }
     }
     // With the service running the VPN is on, so a failed look at the server must not count as a failed connection.
     Err(os_error(match seen {
-        (Ok(_), Ok(Some(SERVICE_RUNNING))) => WAIT_TIMEOUT,
+        (Ok(_), Ok(Some(SERVICE_RUNNING))) => NO_ANSWER,
         (Err(e), Ok(Some(SERVICE_RUNNING))) => {
             log(format!("WireGuard could not say whether the VPN server answers: {e}"));
-            ERROR_READ_FAULT
+            ANSWER_UNKNOWN
         }
         (_, service) => {
             let why = service.map_or_else(|e| e.to_string(), |s| format!("its service is in state {}", s.unwrap_or(0)));
             log(format!("Holdfast could not confirm that the VPN is on: {why}"));
-            ERROR_SERVICE_NOT_ACTIVE
+            NOT_CONFIRMED
         }
     }))
 }
@@ -227,14 +284,14 @@ fn turn_off(
         return Ok(());
     }
     run(&["/uninstalltunnelservice".as_ref(), NAME.as_ref()])?;
-    // WireGuard returns before the tunnel has closed.
+    // WireGuard returns before the tunnel has closed. One that only stopped would come back at the next start of Windows.
     for _ in 0..300 {
-        if matches!(state()?, None | Some(SERVICE_STOPPED)) {
+        if state()?.is_none() {
             return Ok(());
         }
         pause();
     }
-    Err(os_error(ERROR_SERVICE_REQUEST_TIMEOUT))
+    Err(os_error(TOO_SLOW))
 }
 
 fn status() -> Result<String, String> {
@@ -267,16 +324,16 @@ fn explain(e: &io::Error) -> String {
     match e.raw_os_error().map(|c| c as u32) {
         Some(ERROR_CANCELLED) => "the administrator prompt was declined, so nothing changed".into(),
         Some(ERROR_ACCESS_DENIED) => "Windows refused administrator access".into(),
-        Some(ERROR_PROCESS_ABORTED) => "WireGuard could not keep the VPN running, so it was turned off again. Often the server's name \
+        Some(STOPPED_EARLY) => "WireGuard could not keep the VPN running, so it was turned off again. Often the server's name \
             cannot be found, or another VPN is in the way. As administrator, wireguard /dumplog shows the reason"
             .into(),
-        Some(ERROR_SERVICE_EXISTS) => "the VPN failed, and Holdfast could not confirm that it is off. It may try again at every \
+        Some(NOT_REMOVED) => "the VPN failed, and Holdfast could not confirm that it is off. It may try again at every \
             start of Windows. Run holdfast vpn disconnect. Holdfast's activity list has the details"
             .into(),
-        Some(ERROR_SERVICE_NOT_ACTIVE) => "Holdfast could not confirm that the VPN is running, so do not rely on it. Check holdfast vpn \
+        Some(NOT_CONFIRMED) => "Holdfast could not confirm that the VPN is running, so do not rely on it. Check holdfast vpn \
             status, or run holdfast vpn disconnect. Holdfast's activity list has the details"
             .into(),
-        Some(ERROR_SERVICE_REQUEST_TIMEOUT) => "WireGuard took too long. Check holdfast vpn status".into(),
+        Some(TOO_SLOW) => "WireGuard took too long. Check holdfast vpn status".into(),
         Some(ERROR_GEN_FAILURE) => "the administrator step failed. Holdfast's activity list has the details".into(),
         _ => e.to_string(),
     }
@@ -312,6 +369,10 @@ fn run_client(exe: &str, args: &[&OsStr]) -> io::Result<String> {
     run(&dir.join(exe), args)
 }
 
+fn run_wireguard(args: &[&OsStr]) -> io::Result<()> {
+    run_client("wireguard.exe", args).map(|_| ())
+}
+
 fn run(exe: &Path, args: &[&OsStr]) -> io::Result<String> {
     let out = win::hidden(exe).args(args).output()?;
     if !out.status.success() {
@@ -329,7 +390,9 @@ fn safe_text(text: &str) -> String {
     for part in text.split_whitespace().collect::<Vec<_>>().join(" ").split_inclusive(|c| !in_key(c)) {
         let word = part.trim_end_matches(|c| !in_key(c));
         // A key has 44 characters. Shorter pieces count too, because WireGuard quotes broken keys.
-        safe += if word.len() >= 24 { "[redacted]" } else { word };
+        // Half a key has 22. Real words get that long too, but unlike a key they have no capitals after the first letter.
+        let mixed = word.bytes().any(|b| b.is_ascii_lowercase()) && word.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+        safe += if word.len() >= 24 || word.len() >= 22 && mixed { "[redacted]" } else { word };
         safe += &part[word.len()..];
     }
     safe.chars().take(300).collect()
@@ -428,14 +491,14 @@ fn is_locked(permissions: &str) -> bool {
 }
 
 /// An owner can always change the permissions back, so a folder that someone else made first is not safe for the key.
-fn check_owner(dir: &Path) -> io::Result<()> {
+/// `outcome` tells the user what did not happen and what to do.
+fn check_owner(dir: &Path, outcome: &str) -> io::Result<()> {
     let owner = security(dir, OWNER_SECURITY_INFORMATION)?;
     if is_trusted_owner(&owner) {
         return Ok(());
     }
     Err(io::Error::other(format!(
-        "{} does not belong to Windows, the administrators, or the current user ({owner}), so the configuration was not saved. \
-         Delete that folder as administrator and import again",
+        "{} does not belong to Windows, the administrators, or the current user ({owner}), so {outcome}",
         dir.display()
     )))
 }
@@ -669,6 +732,22 @@ fn os_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
+/// The text of an error, also for Holdfast's own codes, which Windows has no words for.
+fn plain(e: &io::Error) -> String {
+    match e.raw_os_error().map(|c| c as u32) {
+        Some(code) if code & OWN != 0 => os_error(code & !OWN).to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// What the elevated copy ends with. 0 would look like success, and "cancelled" like a declined prompt.
+fn exit_code(e: &io::Error) -> i32 {
+    match e.raw_os_error().map(|c| c as u32) {
+        None | Some(0 | ERROR_CANCELLED) => ERROR_GEN_FAILURE as i32,
+        Some(code) => code as i32,
+    }
+}
+
 fn is_error(e: &io::Error, code: u32) -> bool {
     e.raw_os_error() == Some(code as i32)
 }
@@ -832,13 +911,13 @@ mod tests {
     #[test]
     fn a_tunnel_that_fails_to_start_is_removed() {
         let (result, ran) = play(&[None, Some(SERVICE_START_PENDING), Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None], true);
-        assert!(is_error(&result.unwrap_err(), ERROR_PROCESS_ABORTED));
+        assert!(is_error(&result.unwrap_err(), STOPPED_EARLY));
         assert_eq!(ran, [INSTALL, UNINSTALL]);
         let mut slow = vec![Some(SERVICE_START_PENDING); 302];
         (slow[0], slow[301]) = (None, Some(SERVICE_STOP_PENDING));
         slow.push(None);
         let (result, ran) = play(&slow, true);
-        assert!(is_error(&result.unwrap_err(), ERROR_SERVICE_REQUEST_TIMEOUT));
+        assert!(is_error(&result.unwrap_err(), TOO_SLOW));
         assert_eq!(ran, [INSTALL, UNINSTALL]);
     }
 
@@ -941,7 +1020,73 @@ mod tests {
         let (result, ran) = play(&[None], false);
         assert!(result.is_ok() && ran.is_empty());
         let (result, _) = play(&[Some(SERVICE_RUNNING)], false);
-        assert!(is_error(&result.unwrap_err(), ERROR_SERVICE_REQUEST_TIMEOUT), "still on must not look like off");
+        assert!(is_error(&result.unwrap_err(), TOO_SLOW), "still on must not look like off");
+    }
+
+    #[test]
+    fn a_tunnel_that_only_stopped_is_not_called_off() {
+        let (result, _) = play(&[Some(SERVICE_RUNNING), Some(SERVICE_STOPPED)], false);
+        assert!(is_error(&result.unwrap_err(), TOO_SLOW), "it would start again with Windows");
+        let (result, ran) = play(&[Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None], false);
+        assert!(result.is_ok());
+        assert_eq!(ran, [UNINSTALL]);
+    }
+
+    #[test]
+    fn an_error_from_windows_cannot_pass_for_a_result_of_holdfast() {
+        // The way through the elevated copy: out as an exit code, and back in as an error.
+        let back = |e: io::Error| os_error(exit_code(&e) as u32);
+        for (windows, own) in [
+            (WAIT_TIMEOUT, NO_ANSWER),
+            (ERROR_READ_FAULT, ANSWER_UNKNOWN),
+            (ERROR_PROCESS_ABORTED, STOPPED_EARLY),
+            (ERROR_SERVICE_EXISTS, NOT_REMOVED),
+            (ERROR_SERVICE_NOT_ACTIVE, NOT_CONFIRMED),
+            (ERROR_SERVICE_REQUEST_TIMEOUT, TOO_SLOW),
+        ] {
+            assert_eq!(connected(Err(back(os_error(windows)))), Err(os_error(windows).to_string()));
+            assert_ne!(connected(Err(back(os_error(own)))), connected(Err(os_error(windows))));
+            assert_eq!(plain(&os_error(own)), os_error(windows).to_string());
+        }
+        assert!(connected(Err(back(os_error(NO_ANSWER)))).unwrap().contains("has not answered yet"));
+        for unclear in [os_error(0), os_error(ERROR_CANCELLED), io::Error::other("no code")] {
+            assert!(explain(&back(unclear)).contains("the administrator step failed"));
+        }
+    }
+
+    #[test]
+    fn uninstalling_removes_the_tunnel_and_the_stored_key() {
+        let root = std::env::temp_dir().join(format!("holdfast vpn uninstall {}", std::process::id()));
+        let config = root.join("vpn").join("holdfast.conf");
+        let clean = |states: &[Option<u32>], failing: &str| {
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, "secret").unwrap();
+            let (result, ran, _) = play_failing(states, failing, |run, state, _| remove_all(&config, run, state, || {}));
+            assert!(!config.parent().unwrap().exists() && root.exists(), "only the VPN's own folder goes");
+            (result, ran)
+        };
+        let (result, ran) = clean(&[Some(SERVICE_RUNNING), Some(SERVICE_STOP_PENDING), None], "");
+        assert!(result.is_ok());
+        assert_eq!(ran, [UNINSTALL]);
+
+        let (result, ran) = clean(&[None], "");
+        assert!(result.is_ok() && ran.is_empty(), "no tunnel, so nothing to turn off");
+
+        // The key goes even when the tunnel stays, and the caller hears why.
+        let (result, _) = clean(&[Some(SERVICE_RUNNING)], "/uninstalltunnelservice");
+        assert!(result.unwrap_err().to_string().contains("could not be turned off: /uninstalltunnelservice broke"));
+
+        let nothing = play_failing(&[None], "", |run, state, _| remove_all(&config, run, state, || {})).0;
+        assert!(nothing.is_ok(), "no VPN was ever set up");
+
+        // A file in place of the folder cannot be removed as one.
+        std::fs::write(root.join("vpn"), "").unwrap();
+        let stuck = play_failing(&[Some(SERVICE_RUNNING)], "/uninstalltunnelservice", |run, state, _| {
+            remove_all(&config, run, state, || {})
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        let told = stuck.0.unwrap_err().to_string();
+        assert!(told.contains("could not be turned off") && told.contains("could not be deleted"), "{told}");
     }
 
     #[test]
@@ -977,6 +1122,20 @@ mod tests {
         let echo = format!("echo {key}>&2& exit 1");
         let error = run(&win::system32("cmd.exe"), &["/c", &echo].map(OsStr::new)).unwrap_err();
         assert_eq!(error.to_string(), "[redacted]");
+    }
+
+    #[test]
+    fn half_a_key_is_hidden_but_long_words_and_paths_are_not() {
+        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let (a, b) = key.split_at(22);
+        assert_eq!(safe_text(&format!("Invalid key: {a} {b}")), "Invalid key: [redacted] [redacted]");
+        for harmless in [
+            "wireguard /uninstalltunnelservice failed",
+            "Uninstalltunnelservice failed",
+            r"C:\Program Files\WireGuard\Data\Configurations\holdfast.conf.dpapi was not found",
+        ] {
+            assert_eq!(safe_text(harmless), harmless);
+        }
     }
 
     #[test]
@@ -1057,6 +1216,33 @@ mod tests {
             return; // Could not read the current user's SID; skip.
         }
         assert!(is_trusted_owner(&current), "current user {} should be trusted", current);
+    }
+
+    #[test]
+    fn a_key_is_not_saved_below_a_folder_of_another_owner() {
+        // System32 belongs to TrustedInstaller, which is not on the list.
+        let foreign = win::system32("holdfast vpn test");
+        let error = save_config(&foreign.join("holdfast.conf"), "secret").unwrap_err().to_string();
+        assert!(error.contains("does not belong to Windows") && error.contains("was not saved"), "{error}");
+        assert!(!foreign.exists(), "refused before anything was created");
+    }
+
+    #[test]
+    fn a_configuration_in_a_folder_of_another_owner_is_not_used() {
+        let (result, ran, _) = play_failing(&[None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+            connect(&win::system32("holdfast.conf"), run, state, || {}, log)
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("does not belong to Windows") && error.contains("was not turned on"), "{error}");
+        assert!(ran.is_empty(), "{ran:?}");
+
+        let own = std::env::temp_dir().join(format!("holdfast vpn owner {}", std::process::id()));
+        std::fs::create_dir_all(&own).unwrap();
+        let (result, ran, _) = play_failing(&[None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+            connect(&own.join("holdfast.conf"), run, state, || {}, log)
+        });
+        std::fs::remove_dir_all(&own).unwrap();
+        assert!(result.is_ok() && ran.len() == 1, "a trusted folder still connects");
     }
 
     #[test]

@@ -119,6 +119,14 @@ fn open(manager: &Handle, access: u32) -> io::Result<Handle> {
     Handle::new(unsafe { OpenServiceW(manager.0, win::wide(NAME).as_ptr(), access) })
 }
 
+pub fn running() -> bool {
+    let Ok(service) = manager(SC_MANAGER_CONNECT).and_then(|m| open(&m, SERVICE_QUERY_STATUS)) else {
+        return false;
+    };
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(service.0, &mut status) != 0 && status.dwCurrentState == SERVICE_RUNNING }
+}
+
 fn is_installed() -> bool {
     let found = manager(SC_MANAGER_CONNECT).and_then(|m| open(&m, SERVICE_QUERY_STATUS));
     !found.is_err_and(|e| is_error(&e, ERROR_SERVICE_DOES_NOT_EXIST))
@@ -170,13 +178,21 @@ fn install_now() -> io::Result<()> {
 }
 
 fn uninstall_now() -> io::Result<()> {
+    // A VPN can exist without the service, so this runs on both paths. Leftovers are logged, not dropped.
+    let clean = || {
+        if let Err(e) = crate::vpn::uninstall_cleanup() {
+            store::log_event("warning", format!("Uninstalling left the VPN behind: {e}"));
+        }
+    };
     if !is_installed() {
+        clean();
         return crate::firewall::clear();
     }
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = open(&manager, SERVICE_ALL_ACCESS)?;
     stop(&service)?;
     crate::firewall::clear()?;
+    clean();
     check(unsafe { DeleteService(service.0) })?;
     // Fails when this very file is running. The caller tells the user what is left.
     let exe = installed_exe()?;
@@ -290,7 +306,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         unsafe { SetServiceStatus(handle, &status) };
     };
     // Logged first, because the process may end as soon as Windows hears that the service stopped.
-    let code = supervise(guard::run, &STOP, request_stop, |state| report(state, NO_ERROR)).map_or_else(
+    let code = supervise(|| guard::run_as(true), &STOP, request_stop, |state| report(state, NO_ERROR)).map_or_else(
         |why| {
             store::log_event("warning", format!("Protection stopped: {why}"));
             ERROR_PROCESS_ABORTED // An error code makes Windows restart the service.

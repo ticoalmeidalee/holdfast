@@ -13,18 +13,25 @@ const CANARIES: &[(&str, &str)] = &[
 
 /// Where decoys go below a watched `root`: the folders people keep files in, because ransomware goes for those.
 /// `holds_profiles` is set for the service, whose root is the folder with every user's profile in it.
-// shortcut: runs once at startup, so a user added later gets decoys at the next start. Replant on a timer if that matters.
 pub fn folders(root: &Path, holds_profiles: bool) -> Vec<PathBuf> {
+    let mut homes = homes(root, holds_profiles);
     let named = |path: &Path, names: &[&str]| {
         path.file_name().is_some_and(|n| names.iter().any(|name| n.eq_ignore_ascii_case(name)))
     };
-    let mut homes = if holds_profiles { subfolders(root) } else { vec![root.into()] };
-    homes.retain(|p| !holds_profiles || !named(p, &["Public", "Default", "Default User", "All Users"]));
     // OneDrive moves Documents and Desktop into its own folder, called "OneDrive" or "OneDrive - Company".
     let is_onedrive = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("OneDrive"));
     let cloud: Vec<_> = homes.iter().flat_map(|h| subfolders(h)).filter(is_onedrive).collect();
     homes.extend(cloud);
     homes.iter().flat_map(|h| subfolders(h)).filter(|p| named(p, &["Documents", "Desktop", "Downloads"])).collect()
+}
+
+pub fn homes(root: &Path, holds_profiles: bool) -> Vec<PathBuf> {
+    if !holds_profiles {
+        return vec![root.into()];
+    }
+    subfolders(root).into_iter().filter(|p| {
+        !["Public", "Default", "Default User", "All Users"].iter().any(|n| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n)))
+    }).collect()
 }
 
 /// Leaves out links, which could lead the service anywhere. A folder that cannot be read counts as empty.

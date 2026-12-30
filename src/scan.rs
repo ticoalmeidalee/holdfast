@@ -52,11 +52,24 @@ pub fn quick_targets() -> Vec<PathBuf> {
     t
 }
 
-/// The document folders in `home`, or in every profile when `home` is `profiles`, as it is for the service.
+/// The landing folders in `home`, or in every profile when `home` is `profiles`, as it is for the service.
 fn user_folders(home: &Path, profiles: Option<&Path>) -> Vec<PathBuf> {
     let holds_profiles = profiles == Some(home);
     let mut found = ransom::folders(home, holds_profiles);
-    if !holds_profiles {
+    if holds_profiles {
+        for profile in ransom::homes(home, true) {
+            for relative in [r"AppData\Local\Temp", r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"] {
+                // WalkDir follows root links, so check every component before handing it a service target.
+                let mut dir = profile.clone();
+                if Path::new(relative).iter().all(|part| {
+                    dir.push(part);
+                    dir.symlink_metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                }) && dir.read_dir().is_ok() {
+                    found.push(dir);
+                }
+            }
+        }
+    } else {
         // `folders` leaves out links, but a user may have moved these to another drive that way.
         found.extend(["Downloads", "Desktop"].map(|f| home.join(f)).into_iter().filter(|p| p.is_symlink()));
     }
@@ -170,12 +183,21 @@ mod tests {
     }
 
     #[test]
-    fn user_folders_are_found_for_the_service_and_for_one_user() {
+    fn guard_regression_user_folders_are_found_for_the_service_and_for_one_user() {
         let users = std::env::temp_dir().join(format!("holdfast-landing-{}", std::process::id()));
         let wanted = [r"ann\Desktop", r"ann\Documents", r"ann\Downloads", r"bob\Documents"].map(|f| users.join(f));
         for dir in wanted.iter().cloned().chain([users.join("moved")]) {
             std::fs::create_dir_all(dir).unwrap();
         }
+        let extra = [r"ann\AppData\Local\Temp", r"bob\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"].map(|f| users.join(f));
+        for dir in &extra {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(users.join(r"Default\AppData\Local\Temp")).unwrap();
+        std::fs::create_dir_all(users.join(r"moved\Local\Temp")).unwrap();
+        std::fs::create_dir_all(users.join("eve")).unwrap();
+        assert!(win::hidden(win::system32("cmd.exe")).args(["/c", "mklink", "/J"])
+            .arg(users.join(r"eve\AppData")).arg(users.join("moved")).output().unwrap().status.success());
         // Someone who moved Downloads to another drive and left a link behind.
         let link = users.join(r"bob\Downloads");
         let mut mklink = win::hidden(win::system32("cmd.exe"));
@@ -189,7 +211,10 @@ mod tests {
         };
         let (service, ann, bob) = (found(&users), found(&users.join("ann")), found(&users.join("bob")));
         std::fs::remove_dir_all(&users).unwrap();
-        assert_eq!(service, wanted, "the service must not follow a user's link");
+        let mut expected = wanted.to_vec();
+        expected.extend(extra);
+        expected.sort();
+        assert_eq!(service, expected, "the service must not follow a user's link");
         assert_eq!(ann, wanted[..3]);
         assert_eq!(bob, [wanted[3].clone(), link]);
     }
