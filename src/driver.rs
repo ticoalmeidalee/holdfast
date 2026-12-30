@@ -1,13 +1,18 @@
 //! Stage 3 kernel minifilter wire-protocol bridge matching `driver/protocol.h` byte-for-byte.
 //! Connects to `\HoldfastScanPort` when the signed WDK minifilter (`HoldfastMini`) is installed.
-//! The kernel waits 75 ms for a verdict, so answers come from memory only, and every doubt means allow.
-use crate::{quarantine, win};
+//! The kernel waits 75 ms for a verdict and then allows, as does every doubt. The thread that takes requests answers from
+//! memory only. Files not seen before are scanned on other threads, which answer when they finish.
+use crate::engine::{self, Engine, Finding, Level, TOO_BIG, TOO_COMPLEX, Verdict};
+use crate::{clam, quarantine, scan, store, win};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::collections::hash_map::{Entry, HashMap};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -174,16 +179,21 @@ pub fn nt_to_dos_path(nt_path: &str) -> Option<String> {
     map_nt_path(nt_path, &cache.as_ref()?.1)
 }
 
-/// Decides one request. `is_blocked` gets the drive-letter path, or the kernel's own when no drive matches, and must
-/// answer from memory: reading a file here could wait on the very operation the kernel is holding.
-pub fn evaluate_request(req: &ScanRequest, is_blocked: impl Fn(&str) -> bool) -> ScanReply {
-    let Some(request) = parse_request(req) else { return reply(false) };
+/// The drive-letter path, or the kernel's own when no drive matches, of a program or script about to run.
+fn about_to_run(req: &ScanRequest) -> Option<String> {
+    let request = parse_request(req)?;
     // Only running is denied. Denying writes would also stop quarantine from putting a file back.
-    if request.flags & (FLAG_EXECUTE | FLAG_SCRIPT_READ) == 0 {
-        return reply(false);
-    }
-    reply(is_blocked(&nt_to_dos_path(&request.nt_path).unwrap_or(request.nt_path)))
+    (request.flags & (FLAG_EXECUTE | FLAG_SCRIPT_READ) != 0)
+        .then(|| nt_to_dos_path(&request.nt_path).unwrap_or(request.nt_path))
 }
+
+/// Decides one request from memory. `is_blocked` must not read files: that would hold up every other request.
+pub fn evaluate_request(req: &ScanRequest, is_blocked: impl Fn(&str) -> bool) -> ScanReply {
+    reply(about_to_run(req).is_some_and(|path| is_blocked(&path)))
+}
+
+/// Takes the verdict on one file, true for block. May be called from any thread, and too late.
+type Answer = Box<dyn FnOnce(bool) + Send>;
 
 /// Nothing when the kernel does not wait for an answer.
 fn answer(message: &MessageBuffer, is_blocked: impl Fn(&str) -> bool) -> Option<ReplyBuffer> {
@@ -251,6 +261,10 @@ struct Port {
     event: HANDLE,
 }
 
+// SAFETY: a port handle may be used from any thread. Only the thread in `answer_all` waits on the event.
+unsafe impl Send for Port {}
+unsafe impl Sync for Port {}
+
 impl Port {
     /// Nothing when the driver is not loaded, or already has a client.
     fn connect() -> Option<Self> {
@@ -292,11 +306,23 @@ impl Port {
         }
     }
 
-    fn answer_all(&self, stop: &AtomicBool, is_blocked: impl Fn(&str) -> bool) {
+    /// `check` gets every path that `is_blocked` lets through, and must return without waiting for the file.
+    fn answer_all(self: &Arc<Self>, stop: &AtomicBool, is_blocked: impl Fn(&str) -> bool, check: impl Fn(String, Answer)) {
         while !stop.load(Relaxed) {
             let Some(message) = self.next(stop) else { return };
-            if let Some(reply) = answer(&message, &is_blocked) {
-                self.reply(&reply);
+            let Some(mut buffer) = answer(&message, &is_blocked) else { continue };
+            match about_to_run(&message.request) {
+                Some(path) if buffer.reply.verdict == VERDICT_ALLOW => {
+                    // Weak, so a long scan cannot keep a lost connection open. The driver accepts one at a time.
+                    let port = Arc::downgrade(self);
+                    check(path, Box::new(move |block| {
+                        buffer.reply = reply(block);
+                        if let Some(port) = port.upgrade() {
+                            port.reply(&buffer);
+                        }
+                    }));
+                }
+                _ => self.reply(&buffer),
             }
         }
     }
@@ -322,12 +348,122 @@ impl Drop for Port {
 }
 
 /// Answers the driver until `stop` or a disconnect. Returns quietly when the driver is not installed or not loaded.
-pub fn run_client_loop(stop: &AtomicBool, is_blocked: impl Fn(&str) -> bool + Send + Sync + 'static) {
+fn run_client_loop(stop: &AtomicBool, is_blocked: impl Fn(&str) -> bool, check: impl Fn(String, Answer)) {
     if !is_driver_installed() {
         return;
     }
     if let Some(port) = Port::connect() {
-        port.answer_all(stop, is_blocked);
+        Arc::new(port).answer_all(stop, is_blocked, check);
+    }
+}
+
+/// Where to open a path from the kernel, so that Windows opens that file and not one with a similar name.
+fn exact_path(path: String) -> PathBuf {
+    if path.starts_with('\\') {
+        return format!(r"\\?\GLOBALROOT{path}").into(); // No drive letter.
+    }
+    // Windows drops a dot or space at the end, among others, so a harmless `a.exe` could vouch for `a.exe `.
+    // Only those get the long form, because the engine knows the Windows folder by its usual name.
+    match std::path::absolute(&path) {
+        Ok(same) if same.as_os_str() == path.as_str() => same,
+        _ => format!(r"\\?\{path}").into(),
+    }
+}
+
+/// What is known about the content of one version of a file.
+enum Known {
+    Checked { block: bool },
+    /// Being scanned now. Windows opens a program several times to start it, and all of those wait for one scan.
+    Waiting(Vec<Answer>),
+}
+
+/// One engine with everything it has checked. Replaced as a whole when detection data changes.
+struct Content {
+    engine: Engine,
+    // shortcut: kept in memory only, so each file is scanned again after a restart. Save it if that proves slow.
+    known: Mutex<HashMap<u64, Known>>,
+    report: fn(&Finding),
+}
+
+impl Content {
+    fn new(engine: Engine, report: fn(&Finding)) -> Arc<Self> {
+        Arc::new(Self { engine, known: Mutex::default(), report })
+    }
+
+    /// Returns at once. The answer comes from the cache or after a scan, however long that takes.
+    fn check(self: &Arc<Self>, path: String, answer: Answer) {
+        // Apart from the scans, so slow ones do not hold up files that were checked before.
+        static LOOKUPS: LazyLock<ThreadPool> = LazyLock::new(|| pool("lookup"));
+        static SCANS: LazyLock<ThreadPool> = LazyLock::new(|| pool("scan"));
+        let content = self.clone();
+        LOOKUPS.spawn(move || {
+            let path = exact_path(path);
+            // Reading an online-only file would download it.
+            let meta = path.metadata().ok().filter(|m| m.is_file() && !engine::is_cloud_only(m));
+            let Some(meta) = meta else { return answer(false) };
+            let key = scan::cache_key(&path, &meta, content.engine.version);
+            let block = match content.known.lock().unwrap().entry(key) {
+                Entry::Occupied(mut known) => match known.get_mut() {
+                    Known::Checked { block } => *block,
+                    Known::Waiting(answers) => return answers.push(answer),
+                },
+                Entry::Vacant(new) => {
+                    new.insert(Known::Waiting(vec![answer]));
+                    let content = content.clone();
+                    return SCANS.spawn(move || content.scan(key, &path));
+                }
+            };
+            answer(block);
+        });
+    }
+
+    fn scan(&self, key: u64, path: &Path) {
+        let verdict = self.engine.scan_file(&mut self.engine.scanner(), path);
+        // Suspicious files are only reported by the guard, because rules also hit honest programs.
+        let block = matches!(&verdict, Verdict::Found(f) if f.level == Level::Malicious);
+        // A file that was locked, for example, may be readable next time. Not fully checked still means allow.
+        let retry = matches!(&verdict, Verdict::Incomplete(why) if why != TOO_BIG && why != TOO_COMPLEX);
+        let before = {
+            let mut known = self.known.lock().unwrap();
+            if retry { known.remove(&key) } else { known.insert(key, Known::Checked { block }) }
+        };
+        if let Some(Known::Waiting(answers)) = before {
+            answers.into_iter().for_each(|answer| answer(block));
+        }
+        if let Verdict::Found(f) = &verdict
+            && block
+        {
+            (self.report)(f);
+        }
+    }
+}
+
+fn pool(name: &'static str) -> ThreadPool {
+    ThreadPoolBuilder::new().num_threads(4).thread_name(move |i| format!("driver-{name}-{i}")).build().expect("driver threads")
+}
+
+/// Nothing until the engine has loaded, which allows everything.
+static CONTENT: RwLock<Option<Arc<Content>>> = RwLock::new(None);
+
+fn check_content(path: String, answer: Answer) {
+    let content = CONTENT.read().unwrap().clone();
+    match content {
+        Some(content) => content.check(path, answer),
+        None => answer(false),
+    }
+}
+
+/// Does not claim that the first run was stopped: the kernel may have stopped waiting before the scan ended.
+fn report_threat(f: &Finding) {
+    store::log_event("warning", format!("Threat found as it was opened: {} ({}). The driver now refuses to run it", f.path.display(), f.threat));
+}
+
+/// Loads the engine, and again whenever detection data changed. `use_clam` is whether ClamAV answers now.
+fn refresh_content(use_clam: bool) {
+    let version = engine::definitions_version() ^ use_clam as u64;
+    if CONTENT.read().unwrap().as_ref().is_none_or(|c| c.engine.version != version) {
+        let new = Content::new(Engine::load(), report_threat);
+        *CONTENT.write().unwrap() = Some(new);
     }
 }
 
@@ -343,16 +479,23 @@ fn is_quarantined(path: &str) -> bool {
 pub fn serve(stop: &'static AtomicBool) {
     // On its own thread, because reading the quarantine folder can be slow and the kernel does not wait.
     std::thread::spawn(|| {
+        let mut next_clam = Instant::now();
+        let mut use_clam = false;
         while !stop.load(Relaxed) {
             if is_driver_installed() {
                 let paths = quarantine::list().iter().map(|i| i.path.to_string_lossy().to_lowercase()).collect();
                 *QUARANTINED.write().unwrap() = paths;
+                if Instant::now() >= next_clam {
+                    use_clam = clam::is_ready();
+                    next_clam = Instant::now() + Duration::from_secs(30);
+                }
+                refresh_content(use_clam);
             }
             std::thread::sleep(Duration::from_secs(2));
         }
     });
     while !stop.load(Relaxed) {
-        run_client_loop(stop, is_quarantined);
+        run_client_loop(stop, is_quarantined, check_content);
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -383,6 +526,7 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     fn make_req(path: &str, flags: u32) -> ScanRequest {
         let mut buf = [0u16; PATH_UNITS];
@@ -504,7 +648,7 @@ mod tests {
             return; // It would really answer the driver.
         }
         assert!(Port::connect().is_none());
-        run_client_loop(&AtomicBool::new(false), |_| true);
+        run_client_loop(&AtomicBool::new(false), |_| true, |_, answer| answer(true));
     }
 
     #[link(name = "kernel32")]
@@ -524,53 +668,62 @@ mod tests {
         hresult(unsafe { ReadFile(port, buf.cast(), len, null_mut(), io) })
     }
     unsafe extern "system" fn pipe_reply(port: HANDLE, buf: *const ReplyBuffer, len: u32) -> i32 {
-        let mut io = Overlapped { internal: 0, internal_high: 0, offset: 0, event: null_mut() };
         unsafe {
+            // Its own event, because the pipe's is shared with the read that is waiting on another thread.
+            let mut io = Overlapped { internal: 0, internal_high: 0, offset: 0, event: CreateEventW(null(), 1, 0, null()) };
             WriteFile(port, buf.cast(), len, null_mut(), &mut io);
-            hresult(GetOverlappedResult(port, &io, &mut 0, 1))
+            let result = hresult(GetOverlappedResult(port, &io, &mut 0, 1));
+            CloseHandle(io.event);
+            result
         }
     }
 
     /// A pipe stands in for the driver's port: it takes the same overlapped reads, waits, cancels and disconnects.
-    #[test]
-    fn the_port_answers_waits_stops_and_notices_a_disconnect() {
-        use std::io::{Read, Write};
+    fn open_pipe(name: &str) -> (Arc<Port>, std::fs::File) {
         static PIPE: FltLib = FltLib { connect: pipe_connect, get_message: pipe_get, reply_message: pipe_reply };
         const DUPLEX_OVERLAPPED: u32 = 3 | 0x4000_0000;
-        let open = |name: &str| {
-            let name = format!(r"\\.\pipe\holdfast-test-{}-{name}", std::process::id());
-            let port = unsafe { CreateNamedPipeW(win::wide(&name).as_ptr(), DUPLEX_OVERLAPPED, 0, 1, 4096, 4096, 0, null()) };
-            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-            assert!(port as isize != -1 && !event.is_null());
-            let kernel = std::fs::File::options().read(true).write(true).open(name).unwrap();
-            (Port { lib: &PIPE, port, event }, kernel)
-        };
+        let name = format!(r"\\.\pipe\holdfast-test-{}-{name}", std::process::id());
+        let port = unsafe { CreateNamedPipeW(win::wide(&name).as_ptr(), DUPLEX_OVERLAPPED, 0, 1, 4096, 4096, 0, null()) };
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        assert!(port as isize != -1 && !event.is_null());
+        let kernel = std::fs::File::options().read(true).write(true).open(name).unwrap();
+        (Arc::new(Port { lib: &PIPE, port, event }), kernel)
+    }
+
+    fn ask(kernel: &mut std::fs::File, id: u64, path: &str, flags: u32) {
+        let header = FilterMessageHeader { reply_length: 24, message_id: id };
+        let m = MessageBuffer { header, request: make_req(path, flags) };
+        kernel.write_all(unsafe { std::slice::from_raw_parts((&raw const m).cast::<u8>(), 2080) }).unwrap();
+    }
+
+    /// The message id and verdict of the next reply.
+    fn hear(kernel: &mut std::fs::File) -> (u64, u8) {
+        let mut reply = [0u8; 24];
+        kernel.read_exact(&mut reply).unwrap();
+        (u64::from_le_bytes(reply[8..16].try_into().unwrap()), reply[20])
+    }
+
+    #[test]
+    fn the_port_answers_waits_stops_and_notices_a_disconnect() {
         let path = r"\Device\HoldfastTest\drop.exe";
-        let message = |id| MessageBuffer {
-            header: FilterMessageHeader { reply_length: 24, message_id: id },
-            request: make_req(path, FLAG_EXECUTE),
-        };
         let send = move |kernel: &mut std::fs::File, id| {
-            let m = message(id);
-            kernel.write_all(unsafe { std::slice::from_raw_parts((&raw const m).cast::<u8>(), 2080) }).unwrap();
-            let mut reply = [0u8; 24];
-            kernel.read_exact(&mut reply).unwrap();
-            (u64::from_le_bytes(reply[8..16].try_into().unwrap()), reply[20])
+            ask(kernel, id, path, FLAG_EXECUTE);
+            hear(kernel)
         };
 
         // Longer than one 250 ms wait between messages, then the other side goes away.
-        let (port, mut kernel) = open("disconnect");
+        let (port, mut kernel) = open_pipe("disconnect");
         let driver = std::thread::spawn(move || {
             let first = send(&mut kernel, 7);
             std::thread::sleep(Duration::from_millis(400));
             (first, send(&mut kernel, 8))
         });
-        port.answer_all(&AtomicBool::new(false), |p| p == path);
+        port.answer_all(&AtomicBool::new(false), |p| p == path, |_, answer| answer(false));
         drop(port); // Ends the other side too if the loop gave up early.
         assert_eq!(driver.join().unwrap(), ((7, 1), (8, 1)));
 
         // A stop ends a wait that no message will ever end.
-        let (port, _kernel) = open("stop");
+        let (port, _kernel) = open_pipe("stop");
         let stop = AtomicBool::new(false);
         let began = Instant::now();
         std::thread::scope(|s| {
@@ -581,5 +734,128 @@ mod tests {
             assert!(port.next(&stop).is_none());
         });
         assert!(began.elapsed() < Duration::from_secs(2), "took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_slow_scan_does_not_hold_up_the_next_request() {
+        let (port, mut kernel) = open_pipe("slow");
+        let driver = std::thread::spawn(move || {
+            ask(&mut kernel, 1, r"\Device\HoldfastTest\slow.exe", FLAG_EXECUTE);
+            ask(&mut kernel, 2, r"\Device\HoldfastTest\next.exe", FLAG_EXECUTE);
+            [hear(&mut kernel), hear(&mut kernel)]
+        });
+        let slow = Mutex::new(None);
+        port.answer_all(&AtomicBool::new(false), |_| false, |path, answer| {
+            if path.ends_with("slow.exe") {
+                *slow.lock().unwrap() = Some(answer);
+            } else {
+                answer(false);
+                slow.lock().unwrap().take().unwrap()(true);
+            }
+        });
+        drop(port);
+        assert_eq!(driver.join().unwrap(), [(2, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn new_files_are_scanned_once_before_they_run() {
+        use std::os::windows::fs::MetadataExt;
+        use std::sync::atomic::AtomicUsize;
+        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("holdfast-driver-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The process id makes the hash new, in case this PC trusts the plain test file.
+        let threat = format!("{} {}", crate::engine::test_file_content(), std::process::id());
+        let clean = "c".repeat(threat.len());
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (bad, script) = (write("bad.exe", &threat), write("bad.ps1", &threat));
+        let good = write("good.exe", &clean);
+        // Without its last dot, this name leads to a harmless file.
+        write("dot.exe", &clean);
+        std::fs::write(format!(r"\\?\{}\dot.exe.", root.display()), &threat).unwrap();
+
+        let nt = |path: &Path| {
+            let path = path.to_str().unwrap();
+            let (device, drive) = volumes().into_iter().find(|(_, drive)| path.starts_with(drive.as_str())).unwrap();
+            format!("{device}{}", &path[drive.len()..])
+        };
+        let mut engine = Engine::load();
+        engine.use_clam = false;
+        let content = Content::new(engine, |_| { REPORTS.fetch_add(1, Relaxed); });
+        let (port, mut kernel) = open_pipe("content");
+        let client = std::thread::spawn(move || {
+            port.answer_all(&AtomicBool::new(false), |_| false, |path, answer| content.check(path, answer));
+        });
+        let mut id = 0;
+        let mut run = |path: &str, flags| {
+            id += 1;
+            ask(&mut kernel, id, path, flags);
+            let (answered, verdict) = hear(&mut kernel);
+            assert_eq!(answered, id);
+            verdict as u32
+        };
+
+        assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_BLOCK);
+        assert_eq!(run(&nt(&script), FLAG_SCRIPT_READ), VERDICT_BLOCK);
+        assert_eq!(run(&nt(&good), FLAG_EXECUTE), VERDICT_ALLOW);
+        assert_eq!(run(&nt(&bad), FLAG_WRITE), VERDICT_ALLOW, "only running is denied");
+        assert_eq!(run(&nt(&root.join("missing.exe")), FLAG_EXECUTE), VERDICT_ALLOW);
+        assert_eq!(run(&format!("{}.", nt(&root.join("dot.exe"))), FLAG_EXECUTE), VERDICT_BLOCK);
+        assert_eq!(run(&nt(&root.join("dot.exe")), FLAG_EXECUTE), VERDICT_ALLOW);
+
+        // Same size and times, so the same cache key: a second scan would find nothing and allow it.
+        let before = bad.metadata().unwrap();
+        let file = std::fs::File::options().write(true).open(&bad).unwrap();
+        (&file).write_all(clean.as_bytes()).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        assert_eq!(before.last_write_time(), bad.metadata().unwrap().last_write_time());
+        assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_BLOCK, "remembered");
+        // A changed file is a new one.
+        std::fs::write(&good, format!("{threat} changed")).unwrap();
+        assert_eq!(run(&nt(&good), FLAG_EXECUTE), VERDICT_BLOCK);
+
+        // A locked file cannot be checked. That allows it, and is not remembered.
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = write("locked.exe", &threat);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(&locked).unwrap();
+        assert_eq!(run(&nt(&locked), FLAG_EXECUTE), VERDICT_ALLOW);
+        drop(lock);
+        assert_eq!(run(&nt(&locked), FLAG_EXECUTE), VERDICT_BLOCK);
+
+        drop(kernel);
+        client.join().unwrap();
+        // Reported after the answer, so the last one may take a moment.
+        let began = Instant::now();
+        while REPORTS.load(Relaxed) < 5 && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(REPORTS.load(Relaxed), 5, "one report for each threat, not for each run");
+        std::fs::remove_dir_all(format!(r"\\?\{}", root.display())).unwrap();
+    }
+
+    #[test]
+    fn opens_running_together_share_one_scan() {
+        let path = std::env::temp_dir().join(format!("holdfast-shared-{}.exe", std::process::id()));
+        std::fs::write(&path, "clean").unwrap();
+        let mut engine = Engine::load();
+        engine.use_clam = false;
+        let content = Content::new(engine, |_| {});
+        let key = scan::cache_key(&path, &path.metadata().unwrap(), content.engine.version);
+        // As if a scan had begun, so nothing but that scan may answer.
+        content.known.lock().unwrap().insert(key, Known::Waiting(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            content.check(path.to_str().unwrap().into(), Box::new(move |block| tx.send(block).unwrap()));
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        content.scan(key, &path);
+        assert_eq!([(); 3].map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()), [false; 3]);
+        std::fs::remove_file(path).unwrap();
     }
 }
