@@ -18,9 +18,12 @@ const SAFE: Color32 = Color32::from_rgb(28, 98, 84);
 const ALERT: Color32 = Color32::from_rgb(168, 50, 38);
 const WARN: Color32 = Color32::from_rgb(138, 86, 8);
 
+const DASHBOARD_RECENT_EVENTS: usize = 5;
+
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Home,
+    Dashboard,
     Shields,
     Vpn,
     Vault,
@@ -108,6 +111,11 @@ struct StatusSnapshot {
     clam: bool,
     items: Vec<quarantine::Item>,
     events: Vec<store::Event>,
+    startup: Option<Result<StartupSnapshot, String>>,
+}
+
+fn collect_startup() -> Result<StartupSnapshot, String> {
+    Ok((optimize::list_startup()?, optimize::list_disabled_startup()?))
 }
 
 fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: usize) -> StatusSnapshot {
@@ -138,6 +146,7 @@ fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: 
         clam: clam::is_installed(),
         items: quarantine::list(),
         events: store::recent_events(200),
+        startup: Some(collect_startup()),
     }
 }
 
@@ -180,8 +189,6 @@ struct Shared {
     clear_vault_draft: AtomicBool,
     /// Cached optimizer junk scan result.
     junk: Mutex<Option<Result<optimize::JunkReport, String>>>,
-    /// Cached startup items + disabled backups.
-    startup: Mutex<Option<Result<StartupSnapshot, String>>>,
 }
 
 struct App {
@@ -220,6 +227,7 @@ struct App {
     clam: bool,
     items: Vec<quarantine::Item>,
     events: Vec<store::Event>,
+    startup: Option<Result<StartupSnapshot, String>>,
     confirm_delete: Option<String>,
 }
 
@@ -243,6 +251,7 @@ pub fn run() -> Result<(), String> {
     eframe::run_native("Holdfast", options, Box::new(|cc| {
         style(&cc.egui_ctx);
         let page = match std::env::var("HOLDFAST_PAGE").as_deref() {
+            Ok("dashboard") => Page::Dashboard,
             Ok("shields") => Page::Shields,
             Ok("vpn") => Page::Vpn,
             Ok("vault") => Page::Vault,
@@ -294,6 +303,7 @@ impl App {
             clam: false,
             items: vec![],
             events: vec![],
+            startup: None,
             confirm_delete: None,
         }
     }
@@ -360,6 +370,93 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 fn primary(text: &str, fill: Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(fill)
+}
+
+fn event_badge(kind: &str) -> (&'static str, Color32) {
+    match kind {
+        "blocked" => ("Blocked", ALERT),
+        "warning" => ("Warning", WARN),
+        _ => ("Info", SAFE),
+    }
+}
+
+fn is_scan_event(e: &store::Event) -> bool {
+    e.text.starts_with("Quick scan: ")
+        || e.text.starts_with("Full scan: ")
+        || e.text.starts_with("Folder scan: ")
+}
+
+fn scan_checked_count(p: &Progress) -> u64 {
+    p.scanned.load(Ordering::Relaxed) + p.cached.load(Ordering::Relaxed)
+}
+
+fn scan_result_color(summary: &scan::Summary, remaining_findings: usize) -> Color32 {
+    if remaining_findings > 0 {
+        ALERT
+    } else if summary.gaps.is_empty() {
+        SAFE
+    } else {
+        WARN
+    }
+}
+
+fn startup_counts(active: &[optimize::StartupItem]) -> (usize, usize) {
+    let tm_disabled = active.iter().filter(|i| i.disabled_in_task_manager).count();
+    let enabled = active.len() - tm_disabled;
+    (enabled, tm_disabled)
+}
+
+fn format_startup_summary(active: &[optimize::StartupItem], disabled: &[optimize::DisabledItem]) -> String {
+    let (enabled, tm_disabled) = startup_counts(active);
+    if tm_disabled > 0 {
+        format!(
+            "{enabled} active startup item(s), {tm_disabled} disabled in Task Manager, {} switched off by Holdfast",
+            disabled.len()
+        )
+    } else {
+        format!("{enabled} active startup item(s), {} switched off by Holdfast", disabled.len())
+    }
+}
+
+struct DashboardOverview {
+    protection_color: Color32,
+    protection_title: &'static str,
+    protection_detail: &'static str,
+    last_scan_color: Color32,
+    last_scan_title: String,
+    last_scan_detail: String,
+    quarantine_color: Color32,
+    quarantine_title: String,
+    quarantine_detail: String,
+    vpn_color: Color32,
+    vpn_title: &'static str,
+    vpn_detail: String,
+    vault_state: VaultViewState,
+    vault_color: Color32,
+    vault_title: &'static str,
+    vault_detail: String,
+    startup_color: Color32,
+    startup_title: String,
+    startup_detail: String,
+    recent_events: Option<Vec<store::Event>>,
+}
+
+fn dashboard_card(ui: &mut Ui, heading: &str, color: Color32, title: &str, detail: &str, action: &str) -> bool {
+    card(ui, |ui| {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(heading).size(16.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(action).clicked() {
+                    clicked = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(title).size(18.0).strong().color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(detail).small().color(SOFT)).wrap());
+        clicked
+    })
 }
 
 fn pill(ui: &mut Ui, label: &str, on: Option<bool>) {
@@ -454,26 +551,9 @@ impl App {
     }
 
     fn refresh_startup(&mut self) {
-        let shared = self.shared.clone();
-        self.start("Reading startup programs", move |_| {
-            let res: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
-            let msg = match &res {
-                Ok((active, disabled)) => {
-                    let tm_disabled = active.iter().filter(|i| i.disabled_in_task_manager).count();
-                    let enabled = active.len() - tm_disabled;
-                    if tm_disabled > 0 {
-                        Ok(format!(
-                            "{enabled} active startup item(s), {tm_disabled} disabled in Task Manager, {} switched off by Holdfast",
-                            disabled.len()
-                        ))
-                    } else {
-                        Ok(format!("{enabled} active startup item(s), {} switched off by Holdfast", disabled.len()))
-                    }
-                }
-                Err(e) => Err(e.clone()),
-            };
-            *shared.startup.lock().unwrap() = Some(res);
-            msg
+        self.start("Reading startup programs", |_| {
+            let (active, disabled) = collect_startup()?;
+            Ok(format_startup_summary(&active, &disabled))
         });
     }
 
@@ -496,6 +576,7 @@ impl App {
         self.clam = snap.clam;
         self.items = snap.items;
         self.events = snap.events;
+        self.startup = snap.startup;
     }
 
     fn drain_status(&mut self) -> bool {
@@ -597,6 +678,288 @@ impl App {
         }
     }
 
+    fn shield_pills(&self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            pill(ui, "Service", self.status_loaded.then_some(self.service_running));
+            pill(ui, "AMSI", self.status_loaded.then_some(self.amsi_installed));
+            pill(ui, "Web Shield", self.status_loaded.then_some(self.web_enabled));
+            pill(ui, "VPN", self.status_loaded.then_some(self.vpn.running));
+            pill(ui, "Kernel Driver", self.status_loaded.then_some(self.driver_installed));
+        });
+    }
+
+    fn detection_rules_summary(&self) -> String {
+        if !self.status_loaded {
+            return "Checking detection rules...".into();
+        }
+        match self.rules_modified.and_then(|t| t.elapsed().ok()) {
+            Some(a) => format!("Rules updated {}, {} web/scam domains loaded", ago(store::now() - a.as_secs()), self.domain_count),
+            None => "Rules not downloaded yet".into(),
+        }
+    }
+
+    fn vpn_status_banner(&self) -> (Color32, &'static str, &str) {
+        if !self.status_loaded {
+            return (SOFT, "Checking...", "Reading WireGuard VPN status.");
+        }
+        if self.vpn.running {
+            let detail = if self.vpn.summary.is_empty() { "Connected" } else { self.vpn.summary.as_str() };
+            (SAFE, "VPN is connected", detail)
+        } else if !self.vpn.client_installed {
+            let detail = if self.vpn.summary.is_empty() {
+                "WireGuard for Windows is not installed."
+            } else {
+                self.vpn.summary.as_str()
+            };
+            (WARN, "WireGuard not installed", detail)
+        } else if !self.vpn.imported {
+            let detail = if self.vpn.summary.is_empty() {
+                "No WireGuard configuration imported."
+            } else {
+                self.vpn.summary.as_str()
+            };
+            (SOFT, "VPN not configured", detail)
+        } else {
+            let detail = if self.vpn.summary.is_empty() {
+                "Disconnected"
+            } else {
+                self.vpn.summary.as_str()
+            };
+            (SOFT, "VPN is disconnected", detail)
+        }
+    }
+
+    fn dashboard_last_scan(&self) -> (Color32, String, String) {
+        if let Some(scan) = &self.scan {
+            let p = &scan.progress;
+            let checked = scan_checked_count(p);
+            if let Some(summary) = scan.result.get() {
+                let remaining = p.findings.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let color = scan_result_color(summary, remaining);
+                let title = format!("{}: {}", scan.title, summary.headline());
+                let mut detail = format!("{checked} files checked");
+                if summary.found > remaining {
+                    detail += &format!(", {} moved to quarantine", summary.found - remaining);
+                }
+                for gap in &summary.gaps {
+                    detail.push(' ');
+                    detail.push_str(gap);
+                }
+                return (color, title, detail);
+            }
+            return (SOFT, format!("{}: in progress", scan.title), format!("{checked} files checked"));
+        }
+        if !self.status_loaded {
+            return (SOFT, "Checking...".into(), "Reading recent scan history.".into());
+        }
+        if let Some(e) = self.events.iter().find(|e| is_scan_event(e)) {
+            let (_, color) = event_badge(&e.kind);
+            (color, e.text.clone(), ago(e.time))
+        } else {
+            (SOFT, "No scans recorded yet".into(), "Run a Quick or Full scan from Home.".into())
+        }
+    }
+
+    fn dashboard_quarantine(&self) -> (Color32, String, String) {
+        if !self.status_loaded {
+            return (SOFT, "Checking...".into(), "Reading quarantine items.".into());
+        }
+        if self.items.is_empty() {
+            (SAFE, "0 items".into(), self.quarantine_empty_message().unwrap_or("Quarantine is empty.").into())
+        } else {
+            let count = self.items.len();
+            let title = if count == 1 {
+                "1 quarantined item".into()
+            } else {
+                format!("{count} quarantined items")
+            };
+            let latest = self.items.iter().max_by_key(|i| i.time).expect("non-empty");
+            let detail = format!("Most recent: {} ({}, {})", latest.threat, latest.path.display(), ago(latest.time));
+            (WARN, title, detail)
+        }
+    }
+
+    fn dashboard_vault(&self) -> (VaultViewState, Color32, &'static str, String) {
+        let unlocked_entries = self
+            .shared
+            .vault
+            .lock()
+            .ok()
+            .and_then(|slot| slot.unlocked.as_ref().map(|v| v.data.entries.len()));
+        let state = self.vault_view_state(unlocked_entries.is_some());
+        match state {
+            VaultViewState::Checking => (state, SOFT, "Checking...", "Reading password vault status.".into()),
+            VaultViewState::Create => (state, SOFT, "Not created", "No local password vault exists yet.".into()),
+            VaultViewState::Locked => (state, SAFE, "Locked", "Encrypted password vault exists on disk.".into()),
+            VaultViewState::Unlocked => {
+                let n = unlocked_entries.unwrap_or(0);
+                let detail = if n == 1 { "1 saved entry".into() } else { format!("{n} saved entries") };
+                (state, SAFE, "Unlocked", detail)
+            }
+        }
+    }
+
+    fn dashboard_startup(&self) -> (Color32, String, String) {
+        if !self.status_loaded {
+            return (SOFT, "Checking...".into(), "Reading startup programs.".into());
+        }
+        match &self.startup {
+            None => (SOFT, "Not checked yet".into(), "Open Optimize to refresh startup programs.".into()),
+            Some(Err(e)) => (ALERT, "Could not read startup items".into(), e.clone()),
+            Some(Ok((active, disabled))) => {
+                let (enabled, _) = startup_counts(active);
+                let title = if enabled == 1 {
+                    "1 active startup item".into()
+                } else {
+                    format!("{enabled} active startup items")
+                };
+                (INK, title, format_startup_summary(active, disabled))
+            }
+        }
+    }
+
+    fn dashboard_recent_events(&self) -> Option<&[store::Event]> {
+        if !self.status_loaded {
+            None
+        } else {
+            Some(&self.events[..self.events.len().min(DASHBOARD_RECENT_EVENTS)])
+        }
+    }
+
+    fn dashboard_overview(&self) -> DashboardOverview {
+        let (protection_color, protection_title, protection_detail) = self.home_protection_banner();
+        let (last_scan_color, last_scan_title, last_scan_detail) = self.dashboard_last_scan();
+        let (quarantine_color, quarantine_title, quarantine_detail) = self.dashboard_quarantine();
+        let (vpn_color, vpn_title, vpn_detail) = self.vpn_status_banner();
+        let (vault_state, vault_color, vault_title, vault_detail) = self.dashboard_vault();
+        let (startup_color, startup_title, startup_detail) = self.dashboard_startup();
+        let recent_events = self.dashboard_recent_events().map(|slice| slice.to_vec());
+        DashboardOverview {
+            protection_color,
+            protection_title,
+            protection_detail,
+            last_scan_color,
+            last_scan_title,
+            last_scan_detail,
+            quarantine_color,
+            quarantine_title,
+            quarantine_detail,
+            vpn_color,
+            vpn_title,
+            vpn_detail: vpn_detail.to_owned(),
+            vault_state,
+            vault_color,
+            vault_title,
+            vault_detail,
+            startup_color,
+            startup_title,
+            startup_detail,
+            recent_events,
+        }
+    }
+
+    fn dashboard_page(&mut self, ui: &mut Ui) {
+        let view = self.dashboard_overview();
+
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(view.protection_title).size(26.0).strong().color(view.protection_color));
+                    ui.label(RichText::new(view.protection_detail).color(SOFT));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Shields").clicked() {
+                        self.page = Page::Shields;
+                    }
+                    if ui.button("Manage protection").clicked() {
+                        self.page = Page::Home;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            self.shield_pills(ui);
+            ui.add_space(4.0);
+            ui.label(RichText::new(self.detection_rules_summary()).small().color(SOFT));
+        });
+
+        let vault_action = match view.vault_state {
+            VaultViewState::Create => "Create vault",
+            VaultViewState::Locked => "Unlock vault",
+            VaultViewState::Checking | VaultViewState::Unlocked => "Open vault",
+        };
+        let two_cols = ui.available_width() >= 680.0;
+        if two_cols {
+            ui.columns(2, |cols| {
+                if dashboard_card(&mut cols[0], "Last Scan", view.last_scan_color, &view.last_scan_title, &view.last_scan_detail, "Open scans") {
+                    self.page = Page::Home;
+                }
+                if dashboard_card(
+                    &mut cols[1],
+                    "Quarantine",
+                    view.quarantine_color,
+                    &view.quarantine_title,
+                    &view.quarantine_detail,
+                    "Open quarantine",
+                ) {
+                    self.page = Page::Quarantine;
+                }
+            });
+            ui.columns(2, |cols| {
+                if dashboard_card(&mut cols[0], "VPN", view.vpn_color, view.vpn_title, &view.vpn_detail, "Open VPN") {
+                    self.page = Page::Vpn;
+                }
+                if dashboard_card(&mut cols[1], "Password Vault", view.vault_color, view.vault_title, &view.vault_detail, vault_action) {
+                    self.page = Page::Vault;
+                }
+            });
+        } else {
+            if dashboard_card(ui, "Last Scan", view.last_scan_color, &view.last_scan_title, &view.last_scan_detail, "Open scans") {
+                self.page = Page::Home;
+            }
+            if dashboard_card(ui, "Quarantine", view.quarantine_color, &view.quarantine_title, &view.quarantine_detail, "Open quarantine") {
+                self.page = Page::Quarantine;
+            }
+            if dashboard_card(ui, "VPN", view.vpn_color, view.vpn_title, &view.vpn_detail, "Open VPN") {
+                self.page = Page::Vpn;
+            }
+            if dashboard_card(ui, "Password Vault", view.vault_color, view.vault_title, &view.vault_detail, vault_action) {
+                self.page = Page::Vault;
+            }
+        }
+
+        if dashboard_card(ui, "Optimizer Startup", view.startup_color, &view.startup_title, &view.startup_detail, "Open optimizer") {
+            self.page = Page::Optimize;
+        }
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent Activity").size(16.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("View all").clicked() {
+                        self.page = Page::Activity;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            match &view.recent_events {
+                None => {
+                    ui.label(RichText::new("Checking...").color(SOFT));
+                }
+                Some(events) if events.is_empty() => {
+                    ui.label(RichText::new("No recent activity yet.").color(SOFT));
+                }
+                Some(events) => {
+                    for e in events {
+                        let (word, color) = event_badge(&e.kind);
+                        ui.label(RichText::new(format!("{word}, {}", ago(e.time))).small().color(color));
+                        ui.add(egui::Label::new(&e.text).wrap());
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+        });
+    }
+
     fn home(&mut self, ui: &mut Ui) {
         let busy = self.busy();
         card(ui, |ui| {
@@ -627,13 +990,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                pill(ui, "Service", self.status_loaded.then_some(self.service_running));
-                pill(ui, "AMSI", self.status_loaded.then_some(self.amsi_installed));
-                pill(ui, "Web Shield", self.status_loaded.then_some(self.web_enabled));
-                pill(ui, "VPN", self.status_loaded.then_some(self.vpn.running));
-                pill(ui, "Kernel Driver", self.status_loaded.then_some(self.driver_installed));
-            });
+            self.shield_pills(ui);
         });
 
         card(ui, |ui| {
@@ -662,11 +1019,7 @@ impl App {
             ui.label(RichText::new("Detection").size(18.0).strong());
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let age = self.rules_modified.and_then(|t| t.elapsed().ok());
-                    ui.label(match age {
-                        Some(a) => format!("Rules updated {}, {} web/scam domains loaded", ago(store::now() - a.as_secs()), self.domain_count),
-                        None => "Rules not downloaded yet".into(),
-                    });
+                    ui.label(self.detection_rules_summary());
                     if ui.button("Update now").clicked() {
                         self.start("Updating detection rules and web lists", |_| update::run());
                     }
@@ -907,15 +1260,9 @@ impl App {
     fn vpn_page(&mut self, ui: &mut Ui) {
         let busy = self.busy();
         card(ui, |ui| {
-            let color = if self.vpn.running {
-                SAFE
-            } else if !self.vpn.client_installed {
-                WARN
-            } else {
-                SOFT
-            };
-            ui.label(RichText::new(if self.vpn.running { "VPN is connected" } else { "WireGuard VPN" }).size(24.0).strong().color(color));
-            ui.label(RichText::new(&self.vpn.summary).color(SOFT));
+            let (color, title, detail) = self.vpn_status_banner();
+            ui.label(RichText::new(title).size(24.0).strong().color(color));
+            ui.label(RichText::new(detail).color(SOFT));
             ui.add_space(6.0);
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -924,15 +1271,17 @@ impl App {
                     {
                         self.start("Importing WireGuard configuration", move |_| vpn::import_file(&file));
                     }
-                    if self.vpn.running {
-                        if ui.add(primary("Disconnect", ALERT)).clicked() {
-                            self.start("Disconnecting VPN", |_| vpn::disconnect_now());
+                    if self.status_loaded {
+                        if self.vpn.running {
+                            if ui.add(primary("Disconnect", ALERT)).clicked() {
+                                self.start("Disconnecting VPN", |_| vpn::disconnect_now());
+                            }
+                        } else if self.vpn.imported
+                            && self.vpn.client_installed
+                            && ui.add(primary("Connect", SAFE)).clicked()
+                        {
+                            self.start("Connecting VPN", |_| vpn::connect_now());
                         }
-                    } else if self.vpn.imported
-                        && self.vpn.client_installed
-                        && ui.add(primary("Connect", SAFE)).clicked()
-                    {
-                        self.start("Connecting VPN", |_| vpn::connect_now());
                     }
                 });
             });
@@ -1289,80 +1638,75 @@ impl App {
                     self.refresh_startup();
                 }
             });
-            let data: Option<Result<StartupSnapshot, String>> = self.shared.startup.lock().unwrap().clone();
-            match data {
-                None => {
-                    ui.label(RichText::new("Press Refresh startup list to inspect sign-in programs.").small().color(SOFT));
-                }
-                Some(Err(e)) => {
-                    ui.label(RichText::new(e).small().color(ALERT));
-                }
-                Some(Ok((active, disabled))) => {
-                    for item in active {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(!busy && item.can_toggle, |ui| {
-                                    if item.can_toggle && item.disabled_in_task_manager {
-                                        if ui.button("Re-enable").clicked() {
-                                            let target = item.name.clone();
-                                            let shared = self.shared.clone();
-                                            self.start("Re-enabling startup program", move |_| {
-                                                optimize::enable_user_startup(&target)?;
-                                                let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
-                                                *shared.startup.lock().unwrap() = Some(next);
-                                                Ok(format!("Re-enabled {target}."))
-                                            });
-                                        }
-                                    } else if item.can_toggle && ui.button("Disable").clicked() {
-                                        let target = item.name.clone();
-                                        let shared = self.shared.clone();
-                                        self.start("Switching off startup program", move |_| {
-                                            optimize::disable_user_startup(&target)?;
-                                            let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
-                                            *shared.startup.lock().unwrap() = Some(next);
-                                            Ok(format!("Switched off {target}."))
-                                        });
-                                    }
-                                });
-                                ui.vertical(|ui| {
-                                    let heading = if item.disabled_in_task_manager {
-                                        format!("{} ({}, disabled in Task Manager)", item.name, item.source)
-                                    } else {
-                                        format!("{} ({})", item.name, item.source)
-                                    };
-                                    let text = RichText::new(heading).strong();
-                                    ui.label(if item.disabled_in_task_manager { text.color(WARN) } else { text });
-                                    ui.add(egui::Label::new(RichText::new(&item.command).small().color(SOFT)).truncate());
-                                });
-                            });
-                        });
+            if !self.status_loaded {
+                ui.label(RichText::new("Checking...").small().color(SOFT));
+            } else {
+                let data: Option<Result<StartupSnapshot, String>> = self.startup.clone();
+                match data {
+                    None => {
+                        ui.label(RichText::new("Press Refresh startup list to inspect sign-in programs.").small().color(SOFT));
                     }
-                    if !disabled.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Switched off by Holdfast").strong().color(WARN));
-                        for item in disabled {
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).small().color(ALERT));
+                    }
+                    Some(Ok((active, disabled))) => {
+                        for item in active {
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add_enabled_ui(!busy, |ui| {
-                                        if ui.button("Re-enable").clicked() {
+                                    ui.add_enabled_ui(!busy && item.can_toggle, |ui| {
+                                        if item.can_toggle && item.disabled_in_task_manager {
+                                            if ui.button("Re-enable").clicked() {
+                                                let target = item.name.clone();
+                                                self.start("Re-enabling startup program", move |_| {
+                                                    optimize::enable_user_startup(&target)?;
+                                                    Ok(format!("Re-enabled {target}."))
+                                                });
+                                            }
+                                        } else if item.can_toggle && ui.button("Disable").clicked() {
                                             let target = item.name.clone();
-                                            let shared = self.shared.clone();
-                                            self.start("Re-enabling startup program", move |_| {
-                                                optimize::enable_user_startup(&target)?;
-                                                let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
-                                                *shared.startup.lock().unwrap() = Some(next);
-                                                Ok(format!("Re-enabled {target}."))
+                                            self.start("Switching off startup program", move |_| {
+                                                optimize::disable_user_startup(&target)?;
+                                                Ok(format!("Switched off {target}."))
                                             });
                                         }
                                     });
                                     ui.vertical(|ui| {
-                                        ui.label(RichText::new(&item.name).strong());
+                                        let heading = if item.disabled_in_task_manager {
+                                            format!("{} ({}, disabled in Task Manager)", item.name, item.source)
+                                        } else {
+                                            format!("{} ({})", item.name, item.source)
+                                        };
+                                        let text = RichText::new(heading).strong();
+                                        ui.label(if item.disabled_in_task_manager { text.color(WARN) } else { text });
                                         ui.add(egui::Label::new(RichText::new(&item.command).small().color(SOFT)).truncate());
                                     });
                                 });
                             });
+                        }
+                        if !disabled.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Switched off by Holdfast").strong().color(WARN));
+                            for item in disabled {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            if ui.button("Re-enable").clicked() {
+                                                let target = item.name.clone();
+                                                self.start("Re-enabling startup program", move |_| {
+                                                    optimize::enable_user_startup(&target)?;
+                                                    Ok(format!("Re-enabled {target}."))
+                                                });
+                                            }
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&item.name).strong());
+                                            ui.add(egui::Label::new(RichText::new(&item.command).small().color(SOFT)).truncate());
+                                        });
+                                    });
+                                });
+                            }
                         }
                     }
                 }
@@ -1374,11 +1718,11 @@ impl App {
         let p = &scan.progress;
         let result = scan.result.get();
         let done = result.is_some();
-        let checked = p.scanned.load(Ordering::Relaxed) + p.cached.load(Ordering::Relaxed);
+        let checked = scan_checked_count(p);
         let findings = p.findings.lock().unwrap().clone();
         ui.separator();
         if let Some(summary) = result {
-            let color = if !findings.is_empty() { ALERT } else if summary.gaps.is_empty() { SAFE } else { WARN };
+            let color = scan_result_color(summary, findings.len());
             ui.label(RichText::new(format!("{}: {}", scan.title, summary.headline())).strong().color(color));
             if summary.found > findings.len() {
                 ui.label(format!("{} moved to quarantine", summary.found - findings.len()));
@@ -1514,6 +1858,10 @@ impl App {
             }
         });
         card(ui, |ui| {
+            if !self.status_loaded {
+                ui.label(RichText::new("Checking...").color(SOFT));
+                return;
+            }
             let mut shown = 0;
             for e in &self.events {
                 let matches = match self.filter {
@@ -1526,11 +1874,7 @@ impl App {
                     continue;
                 }
                 shown += 1;
-                let (word, color) = match e.kind.as_str() {
-                    "blocked" => ("Blocked", ALERT),
-                    "warning" => ("Warning", WARN),
-                    _ => ("Info", SAFE),
-                };
+                let (word, color) = event_badge(&e.kind);
                 ui.label(RichText::new(format!("{word}, {}", ago(e.time))).small().color(color));
                 ui.add(egui::Label::new(&e.text).wrap());
                 ui.add_space(6.0);
@@ -1553,6 +1897,7 @@ impl eframe::App for App {
                 let kept = self.quarantine_tab_label();
                 for (page, name) in [
                     (Page::Home, "Home"),
+                    (Page::Dashboard, "Dashboard"),
                     (Page::Shields, "Shields"),
                     (Page::Vpn, "VPN"),
                     (Page::Vault, "Vault"),
@@ -1580,6 +1925,7 @@ impl eframe::App for App {
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Home => self.home(ui),
+                Page::Dashboard => self.dashboard_page(ui),
                 Page::Shields => self.shields_page(ui),
                 Page::Vpn => self.vpn_page(ui),
                 Page::Vault => self.vault_page(ui),
@@ -1744,5 +2090,261 @@ mod tests {
         let slot = app.shared.vault.lock().unwrap();
         assert_ne!(slot.generation, stale_gen);
         assert!(slot.unlocked.is_none());
+    }
+
+    fn make_quarantine_item(id: &str, path: &str, threat: &str, time: u64) -> quarantine::Item {
+        let hash = [1u8; 32];
+        let mut item: quarantine::Item = serde_json::from_value(serde_json::json!({
+            "path": path,
+            "threat": threat,
+            "sha256": hash,
+            "time": time
+        }))
+        .unwrap();
+        item.id = id.into();
+        item
+    }
+
+    #[test]
+    fn dashboard_placeholders_do_not_present_unknown_state_as_fact_before_first_snapshot() {
+        let mut app = App::new(Page::Dashboard);
+        let initial = app.dashboard_overview();
+
+        assert!(initial.protection_title.contains("Checking..."), "got {}", initial.protection_title);
+        assert!(initial.last_scan_title.contains("Checking..."), "got {}", initial.last_scan_title);
+        assert!(initial.quarantine_title.contains("Checking..."), "got {}", initial.quarantine_title);
+        assert!(initial.vpn_title.contains("Checking..."), "got {}", initial.vpn_title);
+        assert_eq!(initial.vault_state, VaultViewState::Checking);
+        assert!(initial.vault_title.contains("Checking..."), "got {}", initial.vault_title);
+        assert!(initial.startup_title.contains("Checking..."), "got {}", initial.startup_title);
+        assert!(initial.recent_events.is_none(), "recent events must wait for first snapshot");
+
+        let events = vec![
+            store::Event { time: 200, kind: "warning".into(), text: "Quick scan: 1 item found".into() },
+            store::Event { time: 190, kind: "blocked".into(), text: "Quarantined newer.exe".into() },
+            store::Event { time: 180, kind: "info".into(), text: "Event 3".into() },
+            store::Event { time: 170, kind: "info".into(), text: "Event 4".into() },
+            store::Event { time: 160, kind: "info".into(), text: "Event 5".into() },
+            store::Event { time: 150, kind: "info".into(), text: "Event 6".into() },
+        ];
+        let snap = StatusSnapshot {
+            generation: 1,
+            protected: true,
+            rules: true,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                summary: "Connected via holdfast".into(),
+            },
+            vault_exists: true,
+            items: vec![
+                make_quarantine_item("q-old", r"C:\Temp\old.bin", "OldThreat", 100),
+                make_quarantine_item("q-new", r"C:\Temp\new.bin", "NewThreat", 250),
+            ],
+            events,
+            startup: Some(Ok((
+                vec![
+                    optimize::StartupItem {
+                        name: "Updater".into(),
+                        command: "updater.exe".into(),
+                        source: "this user",
+                        can_toggle: true,
+                        disabled_in_task_manager: false,
+                    },
+                    optimize::StartupItem {
+                        name: "Helper".into(),
+                        command: "helper.exe".into(),
+                        source: "this user",
+                        can_toggle: true,
+                        disabled_in_task_manager: true,
+                    },
+                ],
+                vec![optimize::DisabledItem {
+                    name: "PausedApp".into(),
+                    command: "paused.exe".into(),
+                    expand: false,
+                }],
+            ))),
+            ..Default::default()
+        };
+        app.shared.status_generation.store(1, Ordering::Release);
+        *app.shared.status.lock().unwrap() = Some(snap);
+        assert!(app.drain_status());
+
+        let loaded = app.dashboard_overview();
+        assert_eq!(loaded.protection_title, "Background guard is running");
+        assert_eq!(loaded.last_scan_title, "Quick scan: 1 item found");
+        assert_eq!(loaded.quarantine_title, "2 quarantined items");
+        assert!(loaded.quarantine_detail.contains("NewThreat"), "expected newest item, got {}", loaded.quarantine_detail);
+        assert_eq!(loaded.vpn_title, "VPN is connected");
+        assert_eq!(loaded.vpn_detail, "Connected via holdfast");
+        assert_eq!(loaded.vault_state, VaultViewState::Locked);
+        assert_eq!(loaded.vault_title, "Locked");
+        assert_eq!(loaded.startup_title, "1 active startup item");
+        assert!(loaded.startup_detail.contains("1 disabled in Task Manager"), "got {}", loaded.startup_detail);
+        assert!(loaded.startup_detail.contains("1 switched off by Holdfast"), "got {}", loaded.startup_detail);
+        assert_eq!(loaded.recent_events.as_ref().map(Vec::len), Some(DASHBOARD_RECENT_EVENTS));
+
+        // Unlock vault and verify Dashboard reflects Unlocked state via vault_view_state.
+        app.shared.vault.lock().unwrap().unlocked = Some(UnlockedVault {
+            master: ZeroString("test-passphrase".into()),
+            data: vault::VaultData {
+                entries: vec![vault::Entry {
+                    id: "e1".into(),
+                    title: "Example".into(),
+                    username: "user".into(),
+                    password: "secret".into(),
+                    url: String::new(),
+                    notes: String::new(),
+                    updated: 1,
+                }],
+            },
+        });
+        let unlocked = app.dashboard_overview();
+        assert_eq!(unlocked.vault_state, VaultViewState::Unlocked);
+        assert_eq!(unlocked.vault_title, "Unlocked");
+        assert_eq!(unlocked.vault_detail, "1 saved entry");
+
+        // An in-session completed scan takes precedence over older scan history events and never shows incomplete as SAFE.
+        let scan = Arc::new(Scan { title: "Full scan", progress: Progress::default(), result: OnceLock::new() });
+        scan.progress.scanned.store(12, Ordering::Relaxed);
+        let _ = scan.result.set(scan::Summary { found: 0, gaps: vec!["Stopped early."] });
+        app.scan = Some(scan);
+        let with_scan = app.dashboard_overview();
+        assert_eq!(with_scan.last_scan_title, "Full scan: Scan incomplete");
+        assert_eq!(with_scan.last_scan_color, WARN);
+        assert!(with_scan.last_scan_detail.contains("12 files checked"));
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_leak_into_dashboard() {
+        let mut app = App::new(Page::Dashboard);
+        app.shared.status_generation.store(5, Ordering::Release);
+
+        // Stale generation-4 snapshot before any valid load must be rejected; dashboard stays in Checking... state.
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 4,
+            protected: true,
+            rules: true,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                summary: "Stale VPN".into(),
+            },
+            vault_exists: true,
+            items: vec![make_quarantine_item("q-stale", r"C:\Temp\stale.bin", "StaleThreat", 50)],
+            events: vec![store::Event { time: 50, kind: "warning".into(), text: "Quick scan: Stale scan".into() }],
+            startup: Some(Ok((
+                vec![optimize::StartupItem {
+                    name: "StaleApp".into(),
+                    command: "stale.exe".into(),
+                    source: "this user",
+                    can_toggle: true,
+                    disabled_in_task_manager: false,
+                }],
+                vec![],
+            ))),
+            ..Default::default()
+        });
+        assert!(!app.drain_status(), "stale pre-load snapshot must be rejected");
+        let still_loading = app.dashboard_overview();
+        assert!(still_loading.protection_title.contains("Checking..."));
+        assert!(still_loading.last_scan_title.contains("Checking..."));
+        assert!(still_loading.quarantine_title.contains("Checking..."));
+        assert!(still_loading.vpn_title.contains("Checking..."));
+        assert_eq!(still_loading.vault_state, VaultViewState::Checking);
+        assert!(still_loading.startup_title.contains("Checking..."));
+        assert!(still_loading.recent_events.is_none());
+
+        // Apply valid generation-5 snapshot.
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 5,
+            protected: true,
+            rules: true,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: true,
+                summary: "Tunnel A".into(),
+            },
+            vault_exists: true,
+            items: vec![make_quarantine_item("q-5", r"C:\Temp\fresh.bin", "FreshThreat", 100)],
+            events: vec![store::Event { time: 100, kind: "info".into(), text: "Quick scan: No threats found".into() }],
+            startup: Some(Ok((
+                vec![optimize::StartupItem {
+                    name: "AppA".into(),
+                    command: "appa.exe".into(),
+                    source: "this user",
+                    can_toggle: true,
+                    disabled_in_task_manager: false,
+                }],
+                vec![],
+            ))),
+            ..Default::default()
+        });
+        assert!(app.drain_status(), "generation-5 snapshot must be applied");
+
+        // Invalidate status (bumps generation to 6); a late generation-5 snapshot must not overwrite dashboard state.
+        app.invalidate_status();
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 5,
+            protected: false,
+            rules: false,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: false,
+                summary: "Stale Disconnected".into(),
+            },
+            vault_exists: false,
+            items: vec![
+                make_quarantine_item("q-old1", r"C:\Temp\a.bin", "LeakedThreatA", 200),
+                make_quarantine_item("q-old2", r"C:\Temp\b.bin", "LeakedThreatB", 210),
+            ],
+            events: vec![store::Event { time: 210, kind: "warning".into(), text: "Full scan: 2 items found".into() }],
+            startup: Some(Ok((vec![], vec![]))),
+            ..Default::default()
+        });
+        assert!(!app.drain_status(), "invalidated generation-5 snapshot must be rejected");
+        let after_stale = app.dashboard_overview();
+        assert_eq!(after_stale.protection_title, "Background guard is running");
+        assert_eq!(after_stale.last_scan_title, "Quick scan: No threats found");
+        assert_eq!(after_stale.quarantine_title, "1 quarantined item");
+        assert!(after_stale.quarantine_detail.contains("FreshThreat"));
+        assert_eq!(after_stale.vpn_title, "VPN is connected");
+        assert_eq!(after_stale.vpn_detail, "Tunnel A");
+        assert_eq!(after_stale.vault_state, VaultViewState::Locked);
+        assert_eq!(after_stale.startup_title, "1 active startup item");
+        assert_eq!(after_stale.recent_events.as_ref().unwrap()[0].text, "Quick scan: No threats found");
+
+        // Fresh generation-6 snapshot updates the dashboard.
+        *app.shared.status.lock().unwrap() = Some(StatusSnapshot {
+            generation: 6,
+            protected: false,
+            service_running: true,
+            rules: true,
+            vpn: vpn::VpnView {
+                client_installed: true,
+                imported: true,
+                running: false,
+                summary: "Disconnected cleanly".into(),
+            },
+            vault_exists: false,
+            items: vec![],
+            events: vec![store::Event { time: 300, kind: "info".into(), text: "Full scan: No threats found".into() }],
+            startup: Some(Ok((vec![], vec![]))),
+            ..Default::default()
+        });
+        assert!(app.drain_status(), "generation-6 snapshot must be applied");
+        let after_fresh = app.dashboard_overview();
+        assert_eq!(after_fresh.protection_title, "Windows service is running");
+        assert_eq!(after_fresh.last_scan_title, "Full scan: No threats found");
+        assert_eq!(after_fresh.quarantine_title, "0 items");
+        assert_eq!(after_fresh.vpn_title, "VPN is disconnected");
+        assert_eq!(after_fresh.vpn_detail, "Disconnected cleanly");
+        assert_eq!(after_fresh.vault_state, VaultViewState::Create);
+        assert_eq!(after_fresh.startup_title, "0 active startup items");
     }
 }
