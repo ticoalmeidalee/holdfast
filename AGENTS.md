@@ -15,6 +15,7 @@ No license file yet: the owner has to choose one before publishing. Nothing is p
 - A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
 - The VPN needs the official WireGuard for Windows installed separately; it is not bundled. No live tunnel, UAC step, or import into Program Files has been tested. There is no server picker and no VPN button in the window. Holdfast brings no VPN servers, so the user supplies a config from a provider or their own server.
 - The stored VPN config is protected by folder permissions, not encrypted, and `uninstall-service` leaves it and any active tunnel in place; delete `Program Files\Holdfast\vpn` by hand.
+- VPN security review (ticketed, not fixed): the split-key redaction threshold in `safe_text` is tuned for full 44-char keys, so two whitespace-separated 22-char halves of a key would still leak; the raw Windows error codes across the elevation boundary could theoretically collide; `turn_off` accepts `SERVICE_STOPPED` as success while `clean_up` requires absence, which may matter if the tunnel must survive reboot. All three need live testing to judge.
 
 ## Commands
 - `cargo test`, `cargo build --release`
