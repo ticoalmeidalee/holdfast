@@ -4,7 +4,7 @@ Universal SwiftUI client targeting **macOS 13+** (Apple Silicon and Intel) and *
 
 ## Scope and platform limits
 
-- **On-demand file and link checks:** Scans user-selected files (and folders on macOS) offline against imported SHA-256 hash lists, Malware/Scam domain lists, built-in harmless test markers (`HOLDFAST-HARMLESS-TEST` and EICAR), and nested ZIP archives up to 3 levels / 32 MiB.
+- **On-demand file and link checks:** Scans user-selected files (and folders on macOS) offline against imported SHA-256 hash lists, Malware/Scam domain lists, built-in harmless test markers (assembled at runtime by `test_file_content`, plus EICAR), and nested ZIP archives up to 3 levels / 32 MiB.
 - **No background monitoring on iOS:** Apple's App Sandbox prevents third-party iOS apps from scanning other apps' files or intercepting system processes.
 - **No background daemon on macOS yet:** Real-time pre-execution blocking on macOS requires an Apple Developer ID + Endpoint Security System Extension (`com.apple.developer.endpoint-security.client` entitlement from Apple).
 

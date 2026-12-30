@@ -6,6 +6,7 @@ use std::ffi::{CStr, c_char};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const FILE_LIMIT: u64 = 32 << 20;
 const LIST_LIMIT: u64 = 16 << 20;
@@ -78,12 +79,21 @@ struct Budget {
     remaining: u64,
 }
 
-/// EICAR prefix in hex bytes so source and binaries never trip other scanners.
-const EICAR_PREFIX: &[u8] = &[
-    0x58, 0x35, 0x4F, 0x21, 0x50, 0x25, 0x40, 0x41, 0x50, 0x5B, 0x34, 0x5C, 0x50, 0x5A, 0x58, 0x35,
-    0x34, 0x28, 0x50, 0x5E, 0x29, 0x37, 0x43, 0x43, 0x29, 0x37, 0x7D, 0x24, 0x45, 0x49, 0x43, 0x41,
-    0x52,
-];
+/// EICAR prefix as hex text, parsed on first use: compiled binaries hold the text,
+/// not the raw bytes, so other scanners do not flag Holdfast itself.
+const EICAR_HEX: &str = "58354f2150254041505b345c505a58353428505e2937434329377d244549434152";
+static EICAR_PREFIX: OnceLock<Vec<u8>> = OnceLock::new();
+fn eicar_prefix() -> &'static [u8] {
+    EICAR_PREFIX
+        .get_or_init(|| {
+            EICAR_HEX
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        })
+        .as_slice()
+}
 
 fn inspect(
     bytes: &[u8],
@@ -95,19 +105,27 @@ fn inspect(
     if bytes.starts_with(test_file_content().as_bytes()) {
         return Ok(Some("Harmless Holdfast test marker detected.".into()));
     }
-    if bytes.starts_with(EICAR_PREFIX) {
+    if bytes.starts_with(eicar_prefix()) {
         return Ok(Some("Harmless EICAR antivirus test file detected.".into()));
     }
     if !bad.is_empty() && bad.contains(&Hash::from(Sha256::digest(bytes))) {
         return Ok(Some("SHA-256 matches your blocklist.".into()));
     }
-    if !sites.is_empty()
-        && let Ok(text) = std::str::from_utf8(bytes)
-        && let Some(hit) = sites.find(text)
-    {
-        return Ok(Some(format!("Contains a link to a listed domain: {hit}")));
+    if !sites.is_empty() {
+        // Lossy decode plus NUL stripping: listed domains are found in Latin-1, UTF-16
+        // and UTF-32 files too, so the check never silently skips. Stripping can join
+        // two ASCII runs across a NUL; that false-positive source is accepted.
+        let text = String::from_utf8_lossy(bytes);
+        if let Some(hit) = sites.find(&text.replace('\0', "")) {
+            return Ok(Some(format!("Contains a link to a listed domain: {hit}")));
+        }
     }
     if !bytes.starts_with(b"PK\x03\x04") {
+        // Prefixed archives (self-extracting, embedded) are not opened. Record the gap
+        // so the result never claims a check that did not run.
+        if bytes.windows(4).any(|w| w == b"PK\x03\x04") {
+            return Err("Contains archive data that was not checked.");
+        }
         return Ok(None);
     }
     if depth >= 3 {
@@ -127,10 +145,16 @@ fn inspect(
         };
         let mut member = Vec::new();
         let read = entry.take(budget.remaining + 1).read_to_end(&mut member);
-        budget.remaining = budget
-            .remaining
-            .checked_sub(member.len() as u64)
-            .ok_or("ZIP contents exceed 32 MiB.")?;
+        match budget.remaining.checked_sub(member.len() as u64) {
+            Some(left) => budget.remaining = left,
+            None => {
+                // Exhaust the budget once: later entries stop at their first byte
+                // instead of unpacking the full remainder again.
+                budget.remaining = 0;
+                gap = Some("ZIP contents exceed 32 MiB.");
+                break;
+            }
+        }
         if read.is_err() {
             gap = Some("Damaged ZIP entry.");
             continue;
@@ -263,6 +287,19 @@ pub unsafe extern "C" fn hf_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn zip_bytes(name: &str, content: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file(
+            name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        z.write_all(content).unwrap();
+        z.finish().unwrap().into_inner()
+    }
 
     #[test]
     fn detects_eicar_prefix_in_memory_without_touching_disk() {
@@ -270,7 +307,71 @@ mod tests {
             entries: 8,
             remaining: 1024,
         };
-        let hit = inspect(EICAR_PREFIX, &HashSet::new(), &Domains::default(), 0, &mut budget).unwrap();
+        let hit = inspect(eicar_prefix(), &HashSet::new(), &Domains::default(), 0, &mut budget).unwrap();
         assert!(hit.is_some_and(|m| m.contains("EICAR")));
+    }
+
+    #[test]
+    fn domain_check_runs_on_non_utf8_content() {
+        let sites = Domains::parse("bad.invalid").unwrap();
+        let mut budget = Budget {
+            entries: 8,
+            remaining: 1024,
+        };
+        // One Latin-1 byte must not hide a listed link.
+        let mut latin = b"<a href=https://bad.invalid/x>caf</a>".to_vec();
+        latin.push(0xE9);
+        let hit = inspect(&latin, &HashSet::new(), &sites, 0, &mut budget).unwrap();
+        assert!(hit.is_some_and(|m| m.contains("bad.invalid")));
+        // UTF-16LE NUL padding must not hide it either.
+        let utf16: Vec<u8> = "see https://bad.invalid/x"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let hit = inspect(&utf16, &HashSet::new(), &sites, 0, &mut budget).unwrap();
+        assert!(hit.is_some_and(|m| m.contains("bad.invalid")));
+    }
+
+    #[test]
+    fn prefixed_archive_reports_a_gap_not_clean() {
+        let inner = zip_bytes("x.bin", test_file_content().as_bytes());
+        let mut prefixed = b"MZstub".to_vec();
+        prefixed.extend_from_slice(&inner);
+        let mut budget = Budget {
+            entries: 8,
+            remaining: 4096,
+        };
+        let result = inspect(&prefixed, &HashSet::new(), &Domains::default(), 0, &mut budget);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not checked"));
+    }
+
+    #[test]
+    fn zip_budget_stops_after_first_overflow() {
+        // big.zip unpacks past the budget; mark.zip holds the marker and must not be reached.
+        let big = zip_bytes("big.bin", &[7u8; 2048]);
+        let marked = zip_bytes("mark.bin", test_file_content().as_bytes());
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file(
+            "big.zip",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        z.write_all(&big).unwrap();
+        z.start_file(
+            "mark.zip",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        z.write_all(&marked).unwrap();
+        let outer = z.finish().unwrap().into_inner();
+        let mut budget = Budget {
+            entries: 16,
+            remaining: 3000,
+        };
+        let result = inspect(&outer, &HashSet::new(), &Domains::default(), 0, &mut budget);
+        assert!(result.is_err(), "budget must exhaust after the first overflow");
     }
 }

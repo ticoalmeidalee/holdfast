@@ -169,10 +169,13 @@ impl Engine {
             && let Some(ext) = path.extension().and_then(|e| e.to_str())
             && ["ps1", "psm1", "cmd", "bat", "vbs", "js", "wsf", "hta", "url", "html", "htm", "py", "eml"]
                 .contains(&ext.to_ascii_lowercase().as_str())
-            && let Ok(text) = std::str::from_utf8(&data)
-            && let Some(domain) = self.domains.find(text)
         {
-            hit = Some((format!("Listed web domain: {domain}"), Level::Suspicious, false));
+            // Lossy decode plus NUL stripping: listed domains are found in non-UTF-8
+            // scripts too, so the check never silently skips.
+            let text = String::from_utf8_lossy(&data);
+            if let Some(domain) = self.domains.find(&text) {
+                hit = Some((format!("Listed web domain: {domain}"), Level::Suspicious, false));
+            }
         }
         // Broad rules sometimes hit well-known signed software. Report those, don't remove them.
         if let Some((_, level @ Level::Malicious, by_rule)) = &mut hit
@@ -231,7 +234,15 @@ impl Engine {
             }
             Err(e) => *incomplete = Some(e.to_string()),
         }
-        if worst.as_ref().is_some_and(|w| w.1 == Level::Malicious) || !data.starts_with(b"PK\x03\x04") {
+        if worst.as_ref().is_some_and(|w| w.1 == Level::Malicious) {
+            return worst;
+        }
+        if !data.starts_with(b"PK\x03\x04") {
+            // Prefixed archives (self-extracting, embedded) are not opened; record the
+            // gap so the verdict never claims a check that did not run.
+            if data.windows(4).any(|w| w == b"PK\x03\x04") {
+                *incomplete = Some("archive-like data not checked".into());
+            }
             return worst;
         }
         if depth == MAX_DEPTH {

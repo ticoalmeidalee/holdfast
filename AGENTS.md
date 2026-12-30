@@ -20,6 +20,7 @@ No license file yet: the owner has to choose one before publishing. Local-only r
 - The VPN needs WireGuard for Windows installed separately and a user-supplied `.conf`; stored config is protected by folder ACL + owner checks rather than encryption.
 - `optimize` startup list omits entries disabled in Task Manager and 32-bit all-users keys. `vault` CLI passphrase entry may echo in Git Bash's mintty (works hidden in Windows Terminal / PowerShell / cmd and the desktop UI).
 - `apple/` SwiftUI app has not been built or run in Xcode yet (this host is Windows 10 with no linked Mac); macOS real-time protection requires an Apple Developer ID + Endpoint Security System Extension entitlement, and iOS restricts apps to user-selected on-demand files and pasted links.
+- `driver/pre-24h2` INF not verified with InfVerif on this host (tool not installed); its `Instances` key sits outside `Parameters`, unlike the 24H2+ layout. Confirm `InfVerif /w` passes on both INFs when the Windows SDK tools are available.
 
 ## Commands
 - `cargo test --workspace`, `cargo build --release --workspace`
