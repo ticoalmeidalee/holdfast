@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
@@ -23,6 +24,9 @@ const RECENT_START: Duration = Duration::from_secs(600);
 /// The activity log shows which files were on this PC and when, so it does not go back forever.
 const LOG_DAYS: u64 = 30;
 const LOG_EVENTS: usize = 2000;
+
+/// Files not fully checked because of an unreadable hash list since the last log entry about them.
+static LISTLESS: AtomicU64 = AtomicU64::new(0);
 
 type Shared = Arc<RwLock<Arc<Engine>>>;
 
@@ -252,6 +256,7 @@ fn keep_updated(engine: &Shared) {
             if let Err(e) = prune_log(&store::data_dir()) {
                 store::log_event("warning", format!("Old activity could not be deleted: {e}"));
             }
+            log_listless();
             next_prune = Instant::now() + Duration::from_secs(3600);
         }
         if Instant::now() >= next_clam {
@@ -276,8 +281,31 @@ fn keep_updated(engine: &Shared) {
         if reload || current(engine).version != engine::definitions_version() ^ use_clam as u64 {
             let new = Arc::new(Engine::load());
             *engine.write().unwrap() = new;
+            log_listless();
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// One entry for all of them, because with an unreadable list it would otherwise be one for every file.
+fn log_listless() {
+    let count = LISTLESS.swap(0, Relaxed);
+    if count > 0 {
+        store::log_event("warning", format!("Not fully checked: {count} files, because {}. Run a scan once it is readable", engine::LIST_UNREADABLE));
+    }
+}
+
+/// The user's trusted files, read fresh because one may have been restored a moment ago. Waits for a short lock, since a
+/// threat is left alone without the list.
+fn trusted_files() -> std::io::Result<HashSet<store::Hash>> {
+    let began = Instant::now();
+    loop {
+        match store::read_list("allowed.txt") {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && began.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            list => return list,
+        }
     }
 }
 
@@ -286,19 +314,29 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
         Verdict::Clean => return None,
         Verdict::Incomplete(why) => {
             if file.exists() {
-                store::log_event("info", format!("Not fully checked: {} ({why})", brief(file)));
+                if why == engine::LIST_UNREADABLE {
+                    LISTLESS.fetch_add(1, Relaxed);
+                } else {
+                    store::log_event("info", format!("Not fully checked: {} ({why})", brief(file)));
+                }
             }
             return None;
         }
         Verdict::Found(f) => f,
     };
-    // Read fresh from disk: the user may have restored this file a moment ago.
-    if store::load_hashes("allowed.txt").contains(&f.sha256) {
+    let trusted = trusted_files();
+    if trusted.as_ref().is_ok_and(|list| list.contains(&f.sha256)) {
         return None;
     }
     let path = brief(&f.path);
     if f.level == Level::Suspicious {
         store::log_event("warning", format!("Suspicious, left in place: {path} ({})", f.threat));
+        return None;
+    }
+    // The user may have trusted this very file, so it is neither stopped nor moved.
+    if let Err(e) = trusted {
+        store::log_event("warning", format!("Threat NOT removed: {path} ({}): the list of files you trust could not be read: {e}", f.threat));
+        notify_user("Threat found but not removed", "Holdfast could not read the list of files you trust, so it left a threat in place. Holdfast's Activity page shows where.");
         return None;
     }
     let running = process.is_some_and(|p| p.path().as_ref() == Some(&f.path));
@@ -705,6 +743,60 @@ mod tests {
         for part in ["hunter2", "example.com", "Command:", "/all"] {
             assert!(!log.contains(part), "{log}");
         }
+    }
+
+    #[test]
+    fn unreadable_lists_leave_threats_in_place_and_log_unchecked_files_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_TRUST_TEST";
+        let root = std::env::temp_dir().join(format!("hf-trust-{}", std::process::id()));
+        // As its own process, for the same reason as the test above.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "guard::tests::unreadable_lists_leave_threats_in_place_and_log_unchecked_files_once"])
+                .env(CHILD, &root).env("HOLDFAST_WATCH", &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let logged = |part: &str| store::recent_events(100).iter().filter(|e| e.text.contains(part)).count();
+        let path = root.join("sample.txt");
+        fs::write(&path, "harmless").unwrap();
+        let sha256 = <sha2::Sha256 as sha2::Digest>::digest(b"harmless").into();
+        let found = || Verdict::Found(engine::Finding { path: path.clone(), threat: "Fixture".into(), level: Level::Malicious, sha256 });
+
+        store::add_hashes("allowed.txt", [sha256]).unwrap();
+        let list = store::data_dir().join("allowed.txt");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&list).unwrap();
+        assert!(respond(&path, found(), None).is_none() && path.exists(), "locked");
+        assert_eq!(logged("Threat NOT removed"), 1);
+        // A short lock is waited for, so the list still counts.
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        assert!(respond(&path, found(), None).is_none() && path.exists(), "trusted");
+        unlock.join().unwrap();
+        assert_eq!(logged("Threat NOT removed"), 1, "nothing to report about a trusted file");
+        fs::write(&list, b"\xff\xfe").unwrap();
+        assert!(respond(&path, found(), None).is_none() && path.exists(), "damaged");
+        assert_eq!((logged("Threat NOT removed"), quarantine::list().len()), (2, 0));
+
+        for _ in 0..3 {
+            respond(&path, Verdict::Incomplete(engine::LIST_UNREADABLE.into()), None);
+        }
+        assert_eq!(logged("Not fully checked"), 0);
+        log_listless();
+        log_listless();
+        assert_eq!((logged("Not fully checked: 3 files"), logged("Not fully checked")), (1, 1));
+        respond(&path, Verdict::Incomplete("damaged archive".into()), None);
+        assert_eq!(logged("(damaged archive)"), 1, "other reasons still name the file");
+
+        fs::remove_file(&list).unwrap();
+        assert!(respond(&path, found(), None).is_none() && !path.exists(), "a missing list trusts nothing");
+        assert_eq!(quarantine::list().len(), 1);
     }
 
     #[test]

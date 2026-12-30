@@ -112,16 +112,8 @@ pub fn definitions_version() -> u64 {
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
 }
 
-/// Unlike `store::load_hashes`, tells a list that cannot be read from one that does not exist.
-fn read_list(name: &str) -> std::io::Result<HashSet<Hash>> {
-    match std::fs::read_to_string(store::data_dir().join(name)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
-        text => Ok(store::parse_hashes(&text?)),
-    }
-}
-
 pub fn lists_readable() -> bool {
-    [BAD_LIST, ALLOWED_LIST].iter().all(|name| read_list(name).is_ok())
+    [BAD_LIST, ALLOWED_LIST].iter().all(|name| store::read_list(name).is_ok())
 }
 
 impl Engine {
@@ -134,8 +126,8 @@ impl Engine {
         let use_clam = clam::is_ready();
         let mut lists_loaded = true;
         let mut list = |name| {
-            read_list(name).unwrap_or_else(|e| {
-                store::log_event("warning", format!("The hash list {name} could not be read and is not in use: {e}"));
+            store::read_list(name).unwrap_or_else(|e| {
+                store::log_event("warning", format!("The hash list {name} could not be read and is not in use, so no file can be fully checked: {e}"));
                 lists_loaded = false;
                 HashSet::new()
             })

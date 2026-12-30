@@ -1,5 +1,5 @@
 //! On-demand scans over many files in parallel.
-use crate::engine::{Engine, Finding, TOO_BIG, TOO_COMPLEX, Verdict, is_cloud_only};
+use crate::engine::{Engine, Finding, LIST_UNREADABLE, TOO_BIG, TOO_COMPLEX, Verdict, is_cloud_only};
 use crate::guard::ransom;
 use crate::{store, win};
 use rayon::prelude::*;
@@ -165,8 +165,10 @@ fn is_recent(meta: &Metadata) -> bool {
 
 pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p: &Progress) {
     let depth = if quick { QUICK_DEPTH } else { usize::MAX };
-    let known = if engine.rules_loaded { load_cache(engine.version) } else { Cache::new() };
-    let fresh = Mutex::new(Vec::new());
+    let mut known = load_cache(engine.version);
+    let use_cache = use_cache && engine.rules_loaded;
+    let (inspected, fresh) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let listless = AtomicU64::new(0);
     let own = store::data_dir();
     let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("scan threads");
@@ -177,6 +179,10 @@ pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p
         .take_while(|_| !p.cancel.load(Relaxed));
     let give_up = |path: PathBuf, why: String| {
         p.incomplete.fetch_add(1, Relaxed);
+        // Every file has this reason, so only the first is named. The rest are counted below.
+        if why == LIST_UNREADABLE && listless.fetch_add(1, Relaxed) > 0 {
+            return;
+        }
         p.reasons.lock().unwrap().push((path, why));
     };
     pool.install(|| {
@@ -210,6 +216,7 @@ pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p
                     return;
                 }
                 *p.current.lock().unwrap() = path.into();
+                inspected.lock().unwrap().push(key);
                 match engine.scan_file(scanner, path) {
                     Verdict::Clean => fresh.lock().unwrap().push((key, String::new())),
                     Verdict::Found(f) => p.findings.lock().unwrap().push(f),
@@ -224,13 +231,19 @@ pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p
             },
         )
     });
-    // A fallback scan must never seed clean results for a later successful rules load.
-    if !engine.rules_loaded {
+    let more = listless.into_inner().saturating_sub(1);
+    if more > 0 && let Some((_, why)) = p.reasons.lock().unwrap().iter_mut().find(|(_, why)| why == LIST_UNREADABLE) {
+        *why += &format!(" (and {more} more files)");
+    }
+    // Whatever this scan found, an earlier clean result no longer counts.
+    let outdated = inspected.into_inner().unwrap().iter().filter(|key| known.remove(key).is_some()).count();
+    if engine.rules_loaded {
+        known.extend(fresh.into_inner().unwrap());
+    } else if outdated == 0 {
+        // A fallback scan must never seed clean results for a later successful rules load, only take them away.
         return;
     }
-    let mut all = known;
-    all.extend(fresh.into_inner().unwrap());
-    if let Ok(json) = serde_json::to_vec(&(engine.version, all)) {
+    if let Ok(json) = serde_json::to_vec(&(engine.version, known)) {
         let _ = store::write_atomic(&own.join("cache.json"), &json);
     }
 }
@@ -300,6 +313,16 @@ mod tests {
         assert_eq!(scan().0, "1 item found", "the scan without the list left no result behind");
         std::fs::write(&bad, b"\xff\xfe").unwrap();
         assert_eq!(scan(), incomplete, "damaged");
+        let more = root.join("more");
+        std::fs::create_dir(&more).unwrap();
+        for i in 0..5 {
+            std::fs::write(more.join(format!("{i}.txt")), "ordinary text").unwrap();
+        }
+        let (engine, p) = (Engine::load(), Progress::default());
+        run(&engine, &[more], false, true, &p);
+        let reasons: Vec<_> = p.reasons.lock().unwrap().iter().map(|(_, why)| why.clone()).collect();
+        assert_eq!(reasons, [format!("{LIST_UNREADABLE} (and 4 more files)")], "one line for all of them");
+        assert_eq!(p.incomplete.load(Relaxed), 5, "and each still counts");
         std::fs::remove_file(&bad).unwrap();
 
         let allowed = store::data_dir().join("allowed.txt");
@@ -310,6 +333,64 @@ mod tests {
         assert_eq!(scan(), clean);
         let _held = hold(&allowed);
         assert_eq!(scan().0, "Scan incomplete", "even when the file itself was clean before");
+    }
+
+    #[test]
+    fn a_fresh_scan_takes_away_earlier_clean_results() {
+        use crate::engine::{compile, rules_path};
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_STALE_TEST";
+        // As its own process, for the same reason as the test above.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("holdfast-stale-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "scan::tests::a_fresh_scan_takes_away_earlier_clean_results"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let mut pack: String = (0..1000).map(|i| format!("rule Fixture{i} {{ condition: false }}\n")).collect();
+        pack += r#"rule Bad { meta: score = 100 strings: $a = "stale-fixture" condition: $a }"#;
+        std::fs::write(rules_path(), compile(&pack).0.serialize().unwrap()).unwrap();
+        let mut engine = Engine::load();
+        engine.use_clam = false;
+        let path = root.join("app.txt");
+        let time = std::time::SystemTime::now();
+        // Same size and dates, so only the content tells the two apart and the cache key does not.
+        let write = |text: &str| {
+            let file = File::options().write(true).create(true).truncate(false).open(&path).unwrap();
+            io::Write::write_all(&mut &file, text.as_bytes()).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        // Findings, unchanged since a clean scan, not fully checked.
+        let scan = |engine: &Engine, use_cache| {
+            let p = Progress::default();
+            run(engine, std::slice::from_ref(&path), false, use_cache, &p);
+            (p.findings.lock().unwrap().len(), p.cached.load(Relaxed), p.incomplete.load(Relaxed))
+        };
+        write("clean-fixture");
+        assert_eq!(scan(&engine, true), (0, 0, 0));
+        assert_eq!(scan(&engine, true), (0, 1, 0), "remembered");
+
+        write("stale-fixture");
+        assert_eq!(scan(&engine, false), (1, 0, 0));
+        assert_eq!(scan(&engine, true), (1, 0, 0), "after a threat");
+
+        write("clean-fixture");
+        assert_eq!(scan(&engine, false), (0, 0, 0));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(scan(&engine, false), (0, 0, 1));
+        drop(held);
+        assert_eq!(scan(&engine, true), (0, 0, 0), "after a failure");
+
+        assert_eq!(scan(&engine, true), (0, 1, 0));
+        engine.rules_loaded = false;
+        scan(&engine, false);
+        engine.rules_loaded = true;
+        assert_eq!(scan(&engine, true), (0, 0, 0), "after a scan without the rules");
     }
 
     #[test]

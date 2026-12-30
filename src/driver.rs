@@ -451,8 +451,8 @@ impl Drop for Busy {
 
 impl Content {
     fn new(engine: Engine, report: fn(&Finding), file: Option<PathBuf>) -> Arc<Self> {
-        // Results without the malware rules must never pass for full ones once the rules load.
-        let file = file.filter(|_| engine.rules_loaded);
+        // Results without the malware rules or a hash list must never pass for full ones once those load.
+        let file = file.filter(|_| engine.rules_loaded && engine.lists_loaded);
         let cache = Mutex::new(file.as_deref().map(Cache::load).unwrap_or_default());
         Arc::new(Self { engine, cache, file, saving: Mutex::new(()), busy: AtomicUsize::new(0), report })
     }
@@ -555,9 +555,11 @@ fn report_threat(f: &Finding) {
 }
 
 /// Loads the engine, and again whenever detection data changed. `use_clam` is whether ClamAV answers now.
-fn refresh_content(use_clam: bool) {
+fn refresh_content(use_clam: bool, check_lists: bool) {
     let version = engine::definitions_version() ^ use_clam as u64;
-    if CONTENT.read().unwrap().as_ref().is_none_or(|c| c.engine.version != version) {
+    // A list that was only locked keeps its size and date, so the version never shows that it is back.
+    let outdated = |e: &Engine| e.version != version || (check_lists && !e.lists_loaded && engine::lists_readable());
+    if CONTENT.read().unwrap().as_ref().is_none_or(|c| outdated(&c.engine)) {
         let engine = Engine::load();
         // First, so the new one starts with everything the old one knew.
         save_content();
@@ -591,13 +593,14 @@ pub fn serve(stop: &'static AtomicBool) {
             if is_driver_installed() {
                 let paths = quarantine::list().iter().map(|i| i.path.to_string_lossy().to_lowercase()).collect();
                 *QUARANTINED.write().unwrap() = paths;
-                if Instant::now() >= next_clam {
+                let slow_checks = Instant::now() >= next_clam;
+                if slow_checks {
                     use_clam = clam::is_ready();
                     next_clam = Instant::now() + Duration::from_secs(30);
                     // Here and not after each scan, so a crash costs about 30 seconds of results, which are scanned again.
                     save_content();
                 }
-                refresh_content(use_clam);
+                refresh_content(use_clam, slow_checks);
             }
             std::thread::park_timeout(Duration::from_secs(2)); // `finish` cuts it short.
         }
@@ -1191,6 +1194,54 @@ mod tests {
         settled(5);
         *CONTENT.write().unwrap() = None;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hash_list_that_becomes_readable_is_used_and_leaves_no_earlier_results() {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_RELIST_TEST";
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = temp_folder("relist");
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "driver::tests::a_hash_list_that_becomes_readable_is_used_and_leaves_no_earlier_results"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let mut pack: String = (0..1000).map(|i| format!("rule Fixture{i} {{ condition: false }}\n")).collect();
+        pack += r#"rule Bad { meta: score = 100 strings: $a = "relist-certain" condition: $a }
+                   rule Odd { meta: score = 60 strings: $a = "relist-unsure" condition: $a }"#;
+        std::fs::write(engine::rules_path(), engine::compile(&pack).0.serialize().unwrap()).unwrap();
+        // One is only suspicious without the list of known malware. The other is a threat, but the user trusts it.
+        let (listed, trusted) = (root.join("listed.txt"), root.join("trusted.txt"));
+        let lists = [("bad-hashes.txt", &listed, "relist-unsure"), ("allowed.txt", &trusted, "relist-certain")].map(|(list, path, text)| {
+            std::fs::write(path, text).unwrap();
+            let list = store::data_dir().join(list);
+            std::fs::write(&list, store::hex(&Sha256::digest(text))).unwrap();
+            list
+        });
+        let use_clam = clam::is_ready();
+        let content = || CONTENT.read().unwrap().clone().unwrap();
+        // Another program has them open and shares nothing.
+        let held = lists.map(|list| std::fs::File::options().read(true).share_mode(0).open(list).unwrap());
+        refresh_content(use_clam, true);
+        let before = content();
+        assert!(!before.engine.lists_loaded);
+        assert!(!blocks(&before, &listed) && blocks(&before, &trusted));
+        kept(&before, 2);
+        refresh_content(use_clam, true);
+        assert!(Arc::ptr_eq(&before, &content()), "nothing to gain while they are locked");
+
+        drop(held);
+        refresh_content(use_clam, false);
+        assert!(Arc::ptr_eq(&before, &content()), "the version does not show it");
+        refresh_content(use_clam, true);
+        assert!(content().engine.lists_loaded);
+        assert!(blocks(&content(), &listed) && !blocks(&content(), &trusted), "nothing is left of the earlier results");
     }
 
     #[test]

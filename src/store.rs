@@ -1,12 +1,14 @@
 //! Where Holdfast keeps its files, and crash-safe ways to write them.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
 use windows_sys::Win32::Security::Cryptography::{
@@ -16,8 +18,8 @@ use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// Ends the program when HOLDFAST_DATA points somewhere unsafe: carrying on would put private files there, and
-/// falling back to the normal folder would act on data the caller meant to leave alone.
+/// Ends the program when the folder is unsafe: carrying on would put private files there, and falling back from
+/// HOLDFAST_DATA to the normal folder would act on data the caller meant to leave alone.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HOLDFAST_DATA") {
         return checked_override(Path::new(&dir)).unwrap_or_else(|e| {
@@ -25,9 +27,28 @@ pub fn data_dir() -> PathBuf {
             std::process::exit(2);
         });
     }
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is not set")).join("Holdfast");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    // Checked once, so that a passing error cannot end the guard hours after it started.
+    static DEFAULT: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DEFAULT.get_or_init(|| {
+        default_dir(std::env::var_os("LOCALAPPDATA")).unwrap_or_else(|e| {
+            eprintln!("Error: Holdfast's data folder cannot be used: {e}");
+            std::process::exit(2);
+        })
+    });
+    let _ = fs::create_dir_all(dir);
+    dir.clone()
+}
+
+/// The checks of `checked_override`, except that links above the folder are fine: Windows chose that place, and some
+/// people move their profile to another drive with a link.
+fn default_dir(local: Option<OsString>) -> io::Result<PathBuf> {
+    let local = local.map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| {
+        io::Error::other(r"LOCALAPPDATA is not set to a full path. Set it to your AppData\Local folder, or HOLDFAST_DATA to a private folder")
+    })?;
+    let dir = local.join("Holdfast");
+    refuse_link(&dir)?;
+    create_own(&dir)?;
+    Ok(dir)
 }
 
 /// Creates the folder if needed. It must belong to the current user and not be reached through any link.
@@ -35,31 +56,37 @@ fn checked_override(dir: &Path) -> io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     // Before creating anything, so that nothing is made on the far side of a link.
     refuse_links(&dir)?;
-    fs::create_dir_all(&dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
-    if !is_own(&dir)? {
-        return Err(io::Error::other(format!("{} does not belong to the current user", dir.display())));
-    }
+    create_own(&dir)?;
     Ok(dir)
 }
 
-/// Fails when the path, or any folder above it, is a link. Parts that do not exist yet are fine.
-pub fn refuse_links(path: &Path) -> io::Result<()> {
-    for part in path.ancestors() {
-        match fs::symlink_metadata(part) {
-            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-                return Err(io::Error::other(format!("{} is a link to another place", part.display())));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(io::Error::new(e.kind(), format!("{} could not be checked: {e}", part.display())));
-            }
-            _ => {}
-        }
+fn create_own(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    if !is_own(dir)? {
+        return Err(io::Error::other(format!("{} does not belong to the current user", dir.display())));
     }
     Ok(())
 }
 
-/// True when the owner is the current user, or whatever Windows makes the owner of new files from this process:
-/// for a program running as administrator that is the Administrators group.
+/// Fails when the path, or any folder above it, is a link. Parts that do not exist yet are fine.
+pub fn refuse_links(path: &Path) -> io::Result<()> {
+    path.ancestors().try_for_each(refuse_link)
+}
+
+fn refuse_link(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            Err(io::Error::other(format!("{} is a link to another place", path.display())))
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(io::Error::new(e.kind(), format!("{} could not be checked: {e}", path.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// True when the owner is the current user or the Administrators group, which Windows makes the owner of what a program
+/// running as administrator creates. The same user's normal programs must accept that folder too.
 fn is_own(dir: &Path) -> io::Result<bool> {
     let check = |ok: i32| if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
     let path = crate::win::wide(dir);
@@ -74,17 +101,18 @@ fn is_own(dir: &Path) -> io::Result<bool> {
         if owner.is_null() {
             return Ok(false);
         }
+        if IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 {
+            return Ok(true);
+        }
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
-        let same = [TokenUser, TokenOwner].into_iter().try_fold(false, |found, class| {
-            let mut len = 0;
-            GetTokenInformation(token, class, null_mut(), 0, &mut len);
-            let mut info = vec![0u64; (len as usize).div_ceil(8)];
-            check(GetTokenInformation(token, class, info.as_mut_ptr().cast(), len, &mut len))?;
-            // Both kinds of answer start with a pointer to the SID.
-            Ok(found || EqualSid(owner, *info.as_ptr().cast::<PSID>()) != 0)
-        });
+        let mut len = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+        let mut info = vec![0u64; (len as usize).div_ceil(8)];
+        let read = check(GetTokenInformation(token, TokenUser, info.as_mut_ptr().cast(), len, &mut len));
         CloseHandle(token);
-        same
+        read?;
+        // The answer starts with a pointer to the SID.
+        Ok(EqualSid(owner, *info.as_ptr().cast::<PSID>()) != 0)
     }
 }
 
@@ -219,12 +247,14 @@ fn read_hashes(path: &Path) -> io::Result<HashSet<Hash>> {
     }
 }
 
-/// For checking files, which goes on without a list that cannot be read. Never write the result back.
+/// The named list in the data folder.
+pub fn read_list(name: &str) -> io::Result<HashSet<Hash>> {
+    read_hashes(&data_dir().join(name))
+}
+
+#[cfg(test)]
 pub fn load_hashes(name: &str) -> HashSet<Hash> {
-    read_hashes(&data_dir().join(name)).unwrap_or_else(|e| {
-        log_event("warning", format!("The hash list {name} could not be read and is not in use: {e}"));
-        HashSet::new()
-    })
+    read_list(name).unwrap()
 }
 
 pub fn add_hashes(name: &str, new: impl IntoIterator<Item = Hash>) -> io::Result<usize> {
@@ -302,6 +332,41 @@ mod tests {
         assert!(!made_below, "refused before anything was created");
         assert!(foreign.unwrap_err().to_string().contains("does not belong"));
         assert!(not_a_folder.is_err() && checked_override(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn the_default_data_folder_is_checked_too() {
+        for missing in [None, Some("".into()), Some("relative".into())] {
+            let error = default_dir(missing).unwrap_err().to_string();
+            assert!(error.contains("LOCALAPPDATA") && error.contains("HOLDFAST_DATA"), "says what to do: {error}");
+        }
+        let root = std::env::temp_dir().join(format!("holdfast-default-{}", std::process::id()));
+        let (real, local, moved) = (root.join("real"), root.join("local"), root.join("moved"));
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        for (link, target) in [(local.join("Holdfast"), &real), (moved.clone(), &real)] {
+            let made = crate::win::hidden(crate::win::system32("cmd.exe"))
+                .args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+            assert!(made.status.success());
+        }
+        let linked = default_dir(Some(local.clone().into()));
+        fs::remove_dir(local.join("Holdfast")).unwrap();
+        let fresh = default_dir(Some(local.clone().into()));
+        let moved_profile = default_dir(Some(moved.clone().into()));
+        // Stands in for a folder that cannot be created.
+        fs::write(root.join("file"), "x").unwrap();
+        let blocked = default_dir(Some(root.join("file").into()));
+        fs::remove_dir(&moved).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(linked.unwrap_err().to_string().contains("is a link"));
+        assert_eq!(fresh.unwrap(), local.join("Holdfast"));
+        assert_eq!(moved_profile.unwrap(), moved.join("Holdfast"), "a profile on another drive");
+        assert!(blocked.is_err());
+        // TrustedInstaller owns the first. The second belongs to the Administrators group, as does a data folder that a
+        // command run as administrator created.
+        let windows = crate::win::windows_dir();
+        assert!(create_own(&windows.join("System32")).unwrap_err().to_string().contains("does not belong"));
+        assert!(is_own(&windows.join("Installer")).unwrap());
     }
 
     #[test]
