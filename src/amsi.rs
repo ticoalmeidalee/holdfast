@@ -139,22 +139,28 @@ fn work_elevated(args: &[&str]) -> io::Result<()> {
     }
 }
 
-/// Validates that `bytes` is a 64-bit Windows DLL (`PE\0\0`, `IMAGE_FILE_MACHINE_AMD64`, `IMAGE_FILE_DLL`).
+/// Validates that `bytes` is a PE32+ x64 Windows DLL with sections and Holdfast's COM provider exports/identity.
 pub fn validate_pe64_dll(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return Err("file is not a Windows PE binary".into());
     }
     let pe_off = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
-    if pe_off + 24 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+    if pe_off + 26 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
         return Err("file has an invalid PE header".into());
     }
     let machine = u16::from_le_bytes(bytes[pe_off + 4..pe_off + 6].try_into().unwrap());
+    let sections = u16::from_le_bytes(bytes[pe_off + 6..pe_off + 8].try_into().unwrap());
+    let opt_size = u16::from_le_bytes(bytes[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
     let chars = u16::from_le_bytes(bytes[pe_off + 22..pe_off + 24].try_into().unwrap());
-    if machine != 0x8664 {
-        return Err("AMSI provider DLL must be 64-bit (x64)".into());
+    let opt_magic = u16::from_le_bytes(bytes[pe_off + 24..pe_off + 26].try_into().unwrap());
+    if machine != 0x8664 || opt_magic != 0x20b || sections == 0 || opt_size < 112 || pe_off + 24 + opt_size > bytes.len() {
+        return Err("AMSI provider DLL must be a valid 64-bit (PE32+) binary".into());
     }
     if chars & 0x2000 == 0 {
         return Err("AMSI provider binary is not a DLL".into());
+    }
+    if !bytes.windows(17).any(|w| w == b"DllGetClassObject") || !bytes.windows(22).any(|w| w == b"Holdfast AMSI Provider") {
+        return Err("binary does not look like Holdfast's AMSI provider DLL".into());
     }
     Ok(())
 }
@@ -183,6 +189,8 @@ fn install_now(src: &Path) -> io::Result<()> {
     reject_reparse(dest_dir)?;
     reject_reparse(&dest)?;
 
+    let had_prior = is_installed();
+    let prev_dll = if dest.is_file() { fs::read(&dest).ok() } else { None };
     if !win::starts_with_ignore_case(src, &dest) {
         store::write_atomic(&dest, &data)?;
     }
@@ -196,18 +204,31 @@ fn install_now(src: &Path) -> io::Result<()> {
         vec!["add", &inproc, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Both", "/f"],
         vec!["add", &provider, "/ve", "/t", "REG_SZ", "/d", "Holdfast AMSI Provider", "/f"],
     ];
-    for args in steps {
-        let out = win::hidden(win::system32("reg.exe")).args(args).output()?;
-        if !out.status.success() {
-            // Roll back partial registration on failure.
+    let apply = (|| -> io::Result<()> {
+        for args in steps {
+            let out = win::hidden(win::system32("reg.exe")).args(args).output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+            }
+        }
+        if !is_installed() {
+            return Err(io::Error::other("AMSI registration could not be verified after install"));
+        }
+        Ok(())
+    })();
+    if let Err(err) = apply {
+        // Restore previous state instead of wiping a working prior installation on upgrade failure.
+        if let Some(old_bytes) = prev_dll {
+            let _ = store::write_atomic(&dest, &old_bytes);
+        } else {
+            let _ = fs::remove_file(&dest);
+        }
+        if !had_prior {
             for key in [&provider, &clsid] {
                 let _ = win::hidden(win::system32("reg.exe")).args(["delete", key, "/f"]).output();
             }
-            return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
         }
-    }
-    if !is_installed() {
-        return Err(io::Error::other("AMSI registration could not be verified after install"));
+        return Err(err);
     }
     store::log_event("info", "AMSI script shield installed");
     Ok(())
@@ -296,12 +317,16 @@ mod tests {
         assert!(provider_key().ends_with(CLSID));
         assert!(installed_dll().unwrap().ends_with(r"Holdfast\holdfast_amsi.dll"));
         assert!(validate_pe64_dll(b"not a pe").is_err());
-        let mut fake = vec![0u8; 0x100];
+        let mut fake = vec![0u8; 0x200];
         fake[0..2].copy_from_slice(b"MZ");
         fake[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         fake[0x80..0x84].copy_from_slice(b"PE\0\0");
         fake[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        fake[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        fake[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
         fake[0x80 + 22..0x80 + 24].copy_from_slice(&0x2000u16.to_le_bytes()); // IMAGE_FILE_DLL
+        fake[0x80 + 24..0x80 + 26].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        fake.extend_from_slice(b"DllGetClassObject\0Holdfast AMSI Provider\0");
         assert!(validate_pe64_dll(&fake).is_ok());
         fake[0x80 + 22..0x80 + 24].copy_from_slice(&0x0002u16.to_le_bytes()); // EXE, not DLL
         assert!(validate_pe64_dll(&fake).is_err());

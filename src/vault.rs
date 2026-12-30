@@ -85,20 +85,77 @@ pub fn exists() -> bool {
     present(&path())
 }
 
+/// Cross-process non-truncating file lock covering read-authenticate-mutate-save transactions.
+fn lock_vault(vault_path: &Path) -> Result<fs::File, String> {
+    let lock_path = vault_path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("could not open vault lock: {e}"))?;
+    file.lock().map_err(|e| format!("could not lock the vault: {e}"))?;
+    Ok(file)
+}
+
+/// Cryptographically random 128-bit entry identifier.
+pub fn new_id() -> Result<String, String> {
+    Ok(store::hex(&random::<16>()?))
+}
+
 pub fn create(master: &str) -> Result<(), String> {
     create_at(&path(), master, ITERATIONS)
 }
 
 pub fn unlock(master: &str) -> Result<VaultData, String> {
+    let _lock = lock_vault(&path())?;
     unlock_at(&path(), master, ITERATIONS)
 }
 
-/// The master passphrase must be the one that opens the vault already stored. Takes a moment, so keep it off the UI thread.
-pub fn save(master: &str, data: &VaultData) -> Result<(), String> {
-    save_at(&path(), master, data, ITERATIONS)
+/// Atomically adds one entry under the cross-process vault lock, preventing lost concurrent edits.
+pub fn add_entry(master: &str, entry: Entry) -> Result<VaultData, String> {
+    add_entry_at(&path(), master, entry, ITERATIONS)
+}
+
+/// Atomically removes exactly one entry matching `id` under the cross-process vault lock; refuses ambiguous IDs.
+pub fn delete_entry(master: &str, id: &str) -> Result<VaultData, String> {
+    delete_entry_at(&path(), master, id, ITERATIONS)
+}
+
+fn add_entry_at(path: &Path, master: &str, mut entry: Entry, iterations: u64) -> Result<VaultData, String> {
+    let _lock = lock_vault(path)?;
+    let mut data = unlock_at(path, master, iterations)?;
+    if entry.id.is_empty() || data.entries.iter().any(|e| e.id == entry.id) {
+        entry.id = new_id()?;
+    }
+    data.entries.push(entry);
+    let file = seal(master, &data, iterations)?;
+    store::write_atomic(path, &file).map_err(|e| format!("could not save the vault: {e}"))?;
+    Ok(data)
+}
+
+fn delete_entry_at(path: &Path, master: &str, id: &str, iterations: u64) -> Result<VaultData, String> {
+    let _lock = lock_vault(path)?;
+    let mut data = unlock_at(path, master, iterations)?;
+    let matches = data.entries.iter().filter(|e| e.id == id).count();
+    if matches == 0 {
+        return Err("no vault entry has that identifier".into());
+    }
+    if matches > 1 {
+        return Err("multiple vault entries share that identifier; refusing ambiguous deletion".into());
+    }
+    data.entries.retain(|e| e.id != id);
+    let file = seal(master, &data, iterations)?;
+    store::write_atomic(path, &file).map_err(|e| format!("could not save the vault: {e}"))?;
+    Ok(data)
 }
 
 fn create_at(path: &Path, master: &str, iterations: u64) -> Result<(), String> {
+    let _lock = lock_vault(path)?;
     if present(path) {
         return Err("there already is a password vault".into());
     }
@@ -276,21 +333,21 @@ pub fn command(args: &[String]) -> Result<String, String> {
 
 fn add(title: &str, username: &str, url: &str) -> Result<String, String> {
     let master = master()?;
-    let mut data = unlock(master.text()?)?;
+    let _ = unlock(master.text()?)?;
     let typed = ask("Password to store (leave empty to generate one): ")?;
     let made = typed.0.is_empty();
     let password = if made { generate_password(20)? } else { typed.text()?.into() };
     let message = if made { format!("Saved {title} with this new password: {password}") } else { format!("Saved {title}.") };
-    data.entries.push(Entry {
-        id: store::hex(&random::<8>()?),
+    let entry = Entry {
+        id: new_id()?,
         title: title.into(),
         username: username.into(),
         password,
         url: url.into(),
         notes: String::new(),
         updated: store::now(),
-    });
-    save(master.text()?, &data)?;
+    };
+    add_entry(master.text()?, entry)?;
     Ok(message)
 }
 
@@ -467,5 +524,40 @@ mod tests {
         let mut bytes = *b"secret";
         wipe(&mut bytes);
         assert_eq!(bytes, [0; 6]);
+    }
+
+    #[test]
+    fn atomic_add_and_delete_prevent_ambiguous_removal_and_preserve_entries() {
+        let dir = std::env::temp_dir().join(format!("hf-vault-tx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("vault.hfv");
+        create_at(&file, MASTER, FAST).unwrap();
+
+        let make = |id: &str, title: &str| Entry {
+            id: id.into(),
+            title: title.into(),
+            username: "u".into(),
+            password: "p".into(),
+            url: String::new(),
+            notes: String::new(),
+            updated: 1,
+        };
+        let d1 = add_entry_at(&file, MASTER, make("id-1", "First"), FAST).unwrap();
+        let d2 = add_entry_at(&file, MASTER, make("id-1", "Second"), FAST).unwrap();
+        assert_eq!(d1.entries.len(), 1);
+        assert_eq!(d2.entries.len(), 2);
+        assert_ne!(d2.entries[0].id, d2.entries[1].id);
+        assert_eq!(d2.entries[1].id.len(), 32);
+
+        let after_del = delete_entry_at(&file, MASTER, &d2.entries[0].id, FAST).unwrap();
+        assert_eq!(after_del.entries.len(), 1);
+        assert_eq!(after_del.entries[0].title, "Second");
+        assert!(delete_entry_at(&file, MASTER, "missing", FAST).is_err());
+
+        let dup = VaultData { entries: vec![make("dup", "A"), make("dup", "B")] };
+        save_at(&file, MASTER, &dup, FAST).unwrap();
+        assert!(delete_entry_at(&file, MASTER, "dup", FAST).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

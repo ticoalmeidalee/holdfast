@@ -202,8 +202,10 @@ unsafe fn read_string_attr(stream: *mut IAmsiStream, attr: u32) -> Option<String
     }
     let usable = (got as usize).min(buf.len()) & !1;
     let units: Vec<u16> = buf[..usable]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&u| u != 0)
         .collect();
     Some(String::from_utf16_lossy(&units))
@@ -232,10 +234,14 @@ unsafe fn scan_stream(stream: *mut IAmsiStream) -> Result<Option<&'static str>, 
     if size == 0 {
         return Ok(None);
     }
-    let target = (size as usize).min(MAX_SCAN_BYTES);
+    // Reject streams larger than MAX_SCAN_BYTES rather than silently returning clean on partial content.
+    if size as usize > MAX_SCAN_BYTES {
+        return Err(E_FAIL);
+    }
+    let target = size as usize;
     let mut buf = Vec::with_capacity(target.min(READ_CHUNK_BYTES));
     let mut pos: u64 = 0;
-    while (buf.len()) < target {
+    while buf.len() < target {
         let want = (target - buf.len()).min(READ_CHUNK_BYTES);
         let start = buf.len();
         buf.resize(start + want, 0);
@@ -244,15 +250,13 @@ unsafe fn scan_stream(stream: *mut IAmsiStream) -> Result<Option<&'static str>, 
         if rhr != S_OK {
             return Err(rhr);
         }
-        let got = (read as usize).min(want);
-        buf.truncate(start + got);
-        if got == 0 {
-            break;
+        let got = read as usize;
+        if got == 0 || got > want {
+            // Premature EOF or invalid byte count: do not report NOT_DETECTED on incomplete inspection.
+            return Err(E_FAIL);
         }
+        buf.truncate(start + got);
         pos = pos.saturating_add(got as u64);
-    }
-    if buf.is_empty() {
-        return Err(E_FAIL);
     }
     Ok(inspect_bytes(&buf))
 }
@@ -286,7 +290,7 @@ pub fn inspect_bytes(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -476,6 +480,10 @@ unsafe extern "system" fn factory_lock_server(_this: *mut Factory, lock: i32) ->
     S_OK
 }
 
+/// COM entry point returning the class factory for `CLSID_HOLDFAST_AMSI`.
+///
+/// # Safety
+/// `rclsid`, `riid`, and `ppv` must be valid pointers (or null, which returns an error HRESULT) per the COM ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -499,6 +507,10 @@ pub unsafe extern "system" fn DllGetClassObject(
     hr
 }
 
+/// COM entry point reporting whether Windows may unload `holdfast_amsi.dll`.
+///
+/// # Safety
+/// Safe to call from any thread according to standard COM DLL lifetime rules.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     if OBJECT_COUNT.load(Ordering::Relaxed) == 0 && LOCK_COUNT.load(Ordering::Relaxed) == 0 {
@@ -648,6 +660,16 @@ mod tests {
             };
             assert_eq!(((*(*prov).vtbl).scan)(prov, (&mut multi as *mut MockStream).cast(), &mut res), S_OK);
             assert_eq!(res, AMSI_RESULT_DETECTED);
+
+            // 4. Premature 0-byte EOF mid-stream must return an error HRESULT, never NOT_DETECTED.
+            let mut truncated = MockStream {
+                vtbl: &MOCK_VTBL,
+                data: utf16_bytes("Write-Host 'incomplete'"),
+                app_utf16: "PowerShell".encode_utf16().chain([0]).collect(),
+                chunk_limit: 0,
+                bad_attr_len: false,
+            };
+            assert_eq!(((*(*prov).vtbl).scan)(prov, (&mut truncated as *mut MockStream).cast(), &mut res), E_FAIL);
 
             ((*(*prov).vtbl).release)(prov);
             ((*(*factory).vtbl).release)(factory);

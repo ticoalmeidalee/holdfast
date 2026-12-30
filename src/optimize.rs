@@ -81,7 +81,7 @@ fn run_values(hive: HKEY, key: &str) -> Result<Vec<RunValue>, String> {
         }
         index += 1;
         let is_text = kind == REG_SZ || kind == REG_EXPAND_SZ;
-        let units: Vec<u16> = data[..data_len as usize].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let units: Vec<u16> = data[..data_len as usize].as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
         let text = &units[..units.iter().rposition(|&u| u != 0).map_or(0, |last| last + 1)];
         let name = &name[..name_len as usize];
         let exact = is_text && [name, text].iter().all(|u| !u.contains(&0) && String::from_utf16(u).is_ok());
@@ -133,7 +133,17 @@ fn read_backup(path: &Path) -> Result<Vec<DisabledItem>, String> {
 
 /// Held while the list and the registry change together, so two copies of Holdfast cannot undo each other's work.
 fn lock(backup: &Path) -> Result<File, String> {
-    let file = File::create(backup.with_extension("lock")).map_err(|e| e.to_string())?;
+    let path = backup.with_extension("lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| is_link(&m)) {
+        return Err("refusing to use a redirected lock file".into());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
     file.lock().map_err(|e| e.to_string())?;
     Ok(file)
 }
@@ -274,7 +284,7 @@ fn sweep(root: &Path, min_age: Duration, remove: bool) -> JunkReport {
         let Some(meta) = entry.metadata().ok().filter(|m| is_old(m, min_age)) else { continue };
         if meta.is_dir() {
             if entry.depth() > 0 {
-                folders.push(entry.into_path());
+                folders.push((entry.into_path(), meta.creation_time()));
             }
         } else if let Some(bytes) = if remove { delete_old(entry.path(), &real_root, min_age) } else { Some(meta.len()) } {
             report.files += 1;
@@ -282,9 +292,15 @@ fn sweep(root: &Path, min_age: Duration, remove: bool) -> JunkReport {
         }
     }
     if remove {
-        // Deepest first. Windows refuses to remove a folder that still holds something.
-        for folder in folders.iter().rev() {
-            let _ = open_inside(folder, &real_root).map(|(folder, _)| win::delete_open(&folder));
+        // Deepest first. Re-verify directory type and creation time on the opened handle so a newly created
+        // regular file that took the directory's name is never deleted.
+        for (folder, orig_created) in folders.iter().rev() {
+            if let Some((handle, meta)) = open_inside(folder, &real_root)
+                && meta.is_dir()
+                && meta.creation_time() == *orig_created
+            {
+                let _ = win::delete_open(&handle);
+            }
         }
     }
     report
@@ -471,11 +487,11 @@ mod tests {
         assert!(disable_in(&key, &backup, "holdfast").is_err() && disable_in(&key, &backup, "absent").is_err());
         disable_in(&key, &backup, "sync").unwrap();
         disable_in(&key, &backup, "Müsic").unwrap();
-        assert_eq!(items(&key), [own.clone()]);
+        assert_eq!(items(&key), std::slice::from_ref(&own));
         assert_eq!(list_disabled_in(&key, &backup).unwrap(), [long.clone(), plain.clone()]);
         enable_in(&key, &backup, "Sync").unwrap();
         assert_eq!(items(&key), [own.clone(), long.clone()]);
-        assert_eq!(read_backup(&backup).unwrap(), [plain.clone()]);
+        assert_eq!(read_backup(&backup).unwrap(), std::slice::from_ref(&plain));
 
         // A program that added itself again keeps its newer entry.
         write_backup(&backup, &[entry("Sync", "older", false)]).unwrap();

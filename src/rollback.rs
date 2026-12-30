@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_GEN_FAILURE};
+use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
@@ -287,6 +288,17 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
     if !meta.is_dir() {
         return Err("snapshot target is neither a file nor a directory".into());
     }
+    // Create and validate the destination root before walking children so deleted/empty roots restore cleanly.
+    match fs::symlink_metadata(dest) {
+        Ok(m) if is_reparse_or_symlink(&m) || !m.is_dir() => {
+            return Err(format!("destination {} is not a regular directory", dest.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest).map_err(|err| format!("could not create {}: {err}", dest.display()))?;
+        }
+        Err(e) => return Err(format!("could not inspect {}: {e}", dest.display())),
+    }
 
     let mut walker = walkdir::WalkDir::new(source).follow_links(false).into_iter();
     while let Some(next) = walker.next() {
@@ -369,8 +381,8 @@ fn files_identical(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Copies `src` to a collision-safe versioned backup (`<dest>.holdfast-prev`, `-2`, ...) using `create_new`.
-fn create_versioned_backup(dest: &Path) -> io::Result<PathBuf> {
+/// Reserves a collision-safe versioned backup path (`<dest>.holdfast-prev`, `-2`, ...).
+fn next_backup_path(dest: &Path) -> io::Result<PathBuf> {
     let base = dest.as_os_str().to_os_string();
     for i in 1..=1000u32 {
         let mut cand = base.clone();
@@ -380,28 +392,17 @@ fn create_versioned_backup(dest: &Path) -> io::Result<PathBuf> {
             cand.push(format!(".holdfast-prev-{i}"));
         }
         let backup = PathBuf::from(cand);
-        match OpenOptions::new().write(true).create_new(true).open(&backup) {
-            Ok(mut out) => {
-                let res = (|| {
-                    let mut inp = File::open(dest)?;
-                    io::copy(&mut inp, &mut out)?;
-                    out.sync_all()
-                })();
-                if let Err(e) = res {
-                    drop(out);
-                    let _ = fs::remove_file(&backup);
-                    return Err(e);
-                }
-                return Ok(backup);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        if fs::symlink_metadata(&backup).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(backup);
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many existing backup revisions"))
 }
 
-fn stream_copy_atomic(source: &Path, dest: &Path) -> io::Result<()> {
+/// Streams `source` into an exclusive temp file beside `dest`, then either atomically replaces `dest` via
+/// `ReplaceFileW` (preserving NTFS ACLs/metadata and moving the live file + alternate streams intact to `backup`)
+/// or renames into place when `dest` did not exist.
+fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> io::Result<()> {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -431,7 +432,28 @@ fn stream_copy_atomic(source: &Path, dest: &Path) -> io::Result<()> {
         }
         out.sync_all()?;
         drop(out);
-        fs::rename(&tmp, dest)
+        if let Some(backup_path) = backup {
+            let dst_w = win::wide(dest);
+            let tmp_w = win::wide(&tmp);
+            let bak_w = win::wide(backup_path);
+            // SAFETY: all wide buffers are null-terminated and outlive the call.
+            let ok = unsafe {
+                ReplaceFileW(
+                    dst_w.as_ptr(),
+                    tmp_w.as_ptr(),
+                    bak_w.as_ptr(),
+                    REPLACEFILE_WRITE_THROUGH,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        } else {
+            fs::rename(&tmp, dest)
+        }
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -440,7 +462,7 @@ fn stream_copy_atomic(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn restore_one_file(source: &Path, dest: &Path, summary: &mut RestoreSummary) -> Result<(), String> {
-    match fs::symlink_metadata(dest) {
+    let backup = match fs::symlink_metadata(dest) {
         Ok(m) => {
             if is_reparse_or_symlink(&m) || !m.is_file() {
                 summary.skipped += 1;
@@ -454,19 +476,19 @@ fn restore_one_file(source: &Path, dest: &Path, summary: &mut RestoreSummary) ->
                 Ok(false) => {}
                 Err(e) => return Err(format!("could not compare {}: {e}", dest.display())),
             }
-            // Require a durable versioned backup of the current file before overwriting it.
-            create_versioned_backup(dest)
-                .map_err(|e| format!("could not back up existing {} before restore: {e}", dest.display()))?;
+            Some(next_backup_path(dest).map_err(|e| format!("could not reserve backup path for {}: {e}", dest.display()))?)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = dest.parent() {
                 validate_no_reparse_ancestors(parent)?;
                 fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
             }
+            None
         }
         Err(e) => return Err(format!("could not inspect existing {}: {e}", dest.display())),
-    }
-    stream_copy_atomic(source, dest).map_err(|e| format!("could not restore {}: {e}", dest.display()))?;
+    };
+    stream_replace_atomic(source, dest, backup.as_deref())
+        .map_err(|e| format!("could not restore {}: {e}", dest.display()))?;
     summary.restored += 1;
     Ok(())
 }
@@ -604,6 +626,13 @@ mod tests {
         assert!(!live_dir.join("passwords.txt").exists());
         // Restoring directly into a junction ancestor must fail closed.
         assert!(restore_from_source(&snap_dir.join("report.txt"), &live_dir.join("linkdir\\report.txt")).is_err());
+
+        // Restoring a deleted destination root with nested empty directories must recreate the whole tree.
+        let deleted_root = root.join("deleted_target");
+        fs::create_dir_all(snap_dir.join("empty_branch\\leaf")).unwrap();
+        let res2 = restore_from_source(&snap_dir.join("empty_branch"), &deleted_root).unwrap();
+        assert!(res2.errors.is_empty());
+        assert!(deleted_root.join("leaf").is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 }

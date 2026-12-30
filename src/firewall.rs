@@ -19,8 +19,9 @@ const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $rules = (New-Object -ComObject HNetCfg.FwPolicy2).Rules
 if ($env:HF_ACTION -eq 'list') {
-    $apps = @($rules | Where-Object { $_.Name.StartsWith($env:HF_PREFIX) -and $_.Grouping -eq 'Holdfast' -and $_.ApplicationName } |
-        ForEach-Object ApplicationName | Sort-Object -Unique)
+    $apps = @($rules | Where-Object {
+        $_.Name.StartsWith($env:HF_PREFIX) -and $_.Grouping -eq 'Holdfast' -and $_.ApplicationName -and $_.Enabled -and $_.Action -eq 0
+    } | ForEach-Object ApplicationName | Sort-Object -Unique)
     if ($apps.Count -eq 0) { '[]' } else { $apps | ConvertTo-Json -Compress }
     exit 0
 }
@@ -36,7 +37,7 @@ foreach ($dir in 1,2) {
         foreach ($item in $existing) { $rules.Remove($item.Name) }
     } else {
         $valid = @($existing | Where-Object {
-            $_.ApplicationName -eq $env:HF_PROGRAM -and $_.Direction -eq $dir -and $_.Action -eq 0 -and $_.Enabled
+            $_.ApplicationName -eq $env:HF_PROGRAM -and $_.Direction -eq $dir -and $_.Action -eq 0 -and $_.Enabled -and $_.Profiles -eq 2147483647
         })
         if ($existing.Count -gt 0 -and $valid.Count -eq 0) {
             foreach ($item in $existing) { $rules.Remove($item.Name) }

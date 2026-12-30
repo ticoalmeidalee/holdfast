@@ -178,33 +178,46 @@ fn install_now() -> io::Result<()> {
 }
 
 fn uninstall_now() -> io::Result<()> {
-    // A VPN or Web Shield can exist without the service, so both run on both paths. Leftovers are logged, not dropped.
-    let clean = || {
-        if let Err(e) = crate::vpn::uninstall_cleanup() {
-            store::log_event("warning", format!("Uninstalling left the VPN behind: {e}"));
-        }
+    // Restore DNS and clean VPN/AMSI on both paths; return an error if DNS or other cleanup left state behind.
+    let clean = || -> Vec<String> {
+        let mut left = Vec::new();
         if let Err(e) = crate::web::uninstall_cleanup() {
+            let msg = format!("Web Shield DNS could not be restored: {e}");
             store::log_event("warning", format!("Uninstalling left Web Shield DNS behind: {e}"));
+            left.push(msg);
+        }
+        if let Err(e) = crate::vpn::uninstall_cleanup() {
+            let msg = format!("VPN cleanup failed: {e}");
+            store::log_event("warning", format!("Uninstalling left the VPN behind: {e}"));
+            left.push(msg);
         }
         if let Err(e) = crate::amsi::uninstall_cleanup() {
+            let msg = format!("AMSI cleanup failed: {e}");
             store::log_event("warning", format!("Uninstalling left AMSI behind: {e}"));
+            left.push(msg);
         }
+        left
     };
     if !is_installed() {
-        clean();
-        return crate::firewall::clear();
+        let mut left = clean();
+        if let Err(e) = crate::firewall::clear() {
+            left.push(format!("firewall cleanup failed: {e}"));
+        }
+        return if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) };
     }
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = open(&manager, SERVICE_ALL_ACCESS)?;
     stop(&service)?;
-    crate::firewall::clear()?;
-    clean();
+    let mut left = clean();
+    if let Err(e) = crate::firewall::clear() {
+        left.push(format!("firewall cleanup failed: {e}"));
+    }
     check(unsafe { DeleteService(service.0) })?;
     // Fails when this very file is running. The caller tells the user what is left.
     let exe = installed_exe()?;
     let _ = retry(|| std::fs::remove_file(&exe));
     let _ = std::fs::remove_dir(exe.parent().unwrap());
-    Ok(())
+    if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) }
 }
 
 fn copy_to(exe: &Path) -> io::Result<()> {
@@ -311,6 +324,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         let status = status(state, code);
         unsafe { SetServiceStatus(handle, &status) };
     };
+    let driver = std::thread::spawn(|| crate::driver::serve(&STOP));
     // Logged first, because the process may end as soon as Windows hears that the service stopped.
     let code = supervise(|| guard::run_as(true), &STOP, request_stop, |state| report(state, NO_ERROR)).map_or_else(
         |why| {
@@ -319,6 +333,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         },
         |_| NO_ERROR,
     );
+    // Also set when the guard ended by itself, so the driver is let go of before Windows hears of the stop.
+    STOP.store(true, Relaxed);
+    let _ = driver.join();
     report(SERVICE_STOPPED, code);
 }
 

@@ -225,10 +225,10 @@ fn turn_on(
     log: impl Fn(String),
 ) -> io::Result<()> {
     // One that Windows is already starting only needs waiting for. WireGuard replaces a stopped one itself.
-    if matches!(state()?, None | Some(SERVICE_STOPPED)) {
-        if let Err(e) = run(&["/installtunnelservice".as_ref(), config.as_ref()]) {
-            return Err(clean_up(e, run, state, pause, log));
-        }
+    if matches!(state()?, None | Some(SERVICE_STOPPED))
+        && let Err(e) = run(&["/installtunnelservice".as_ref(), config.as_ref()])
+    {
+        return Err(clean_up(e, run, state, pause, log));
     }
     let result = (|| {
         for _ in 0..300 {

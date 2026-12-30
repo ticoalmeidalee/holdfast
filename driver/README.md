@@ -1,6 +1,6 @@
 # Holdfast Stage 3
 
-This demand-start minifilter targets Windows 11 24H2 and later on x64, on local NTFS volumes. It implements a file-open policy hook. The Rust service still needs a port client. ELAM requires a separate boot driver and certification.
+This demand-start minifilter targets Windows 11 24H2 and later on x64, on local NTFS volumes. It implements a file-open policy hook. The Rust service (`src/driver.rs`, `src/service.rs`) includes the `fltlib.dll` port client loop and connects automatically when the driver is loaded. ELAM requires a separate boot driver and certification.
 
 ## Build a test package
 

@@ -43,14 +43,30 @@ struct Scan {
     done: AtomicBool,
 }
 
+struct ZeroString(String);
+
+impl Drop for ZeroString {
+    fn drop(&mut self) {
+        wipe_str(&mut self.0);
+    }
+}
+
 struct UnlockedVault {
-    master: String,
+    master: ZeroString,
     data: vault::VaultData,
 }
 
-impl Drop for UnlockedVault {
+#[derive(Default)]
+struct VaultSlot {
+    generation: u64,
+    unlocked: Option<UnlockedVault>,
+}
+
+struct TaskGuard(Arc<Shared>);
+
+impl Drop for TaskGuard {
     fn drop(&mut self) {
-        wipe_str(&mut self.master);
+        *self.0.task.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -65,22 +81,29 @@ fn wipe_str(s: &mut String) {
     s.clear();
 }
 
+type StartupSnapshot = (Vec<optimize::StartupItem>, Vec<optimize::DisabledItem>);
+type StartupRows = (Vec<(String, String, &'static str, bool)>, Vec<optimize::DisabledItem>);
+
 #[derive(Default)]
 struct Shared {
     /// What the background task is doing, if one is running.
     task: Mutex<Option<String>>,
     /// Result of the last action: (is an error, text).
     message: Mutex<Option<(bool, String)>>,
+    /// Cached live Web Shield health status (probed off the UI thread).
+    web_status: Mutex<Option<(bool, String)>>,
     /// Cached firewall block list refreshed on demand.
     firewall_apps: Mutex<Option<Result<Vec<String>, String>>>,
     /// Cached shadow copy snapshots refreshed on demand.
     snapshots: Mutex<Option<Result<Vec<rollback::Snapshot>, String>>>,
-    /// Unlocked password vault (wiped on lock/exit).
-    vault: Mutex<Option<UnlockedVault>>,
+    /// Unlocked password vault with lock generation counter (wiped on lock/exit).
+    vault: Mutex<VaultSlot>,
+    /// Set by background add-entry worker on success so the UI wipes the form draft only after persistence.
+    clear_vault_draft: AtomicBool,
     /// Cached optimizer junk scan result.
     junk: Mutex<Option<Result<optimize::JunkReport, String>>>,
     /// Cached startup items + disabled backups.
-    startup: Mutex<Option<Result<(Vec<optimize::StartupItem>, Vec<optimize::DisabledItem>), String>>>,
+    startup: Mutex<Option<Result<StartupSnapshot, String>>>,
 }
 
 struct App {
@@ -262,20 +285,29 @@ fn pill(ui: &mut Ui, label: &str, on: bool) {
 
 impl App {
     fn busy(&self) -> bool {
-        self.shared.task.lock().unwrap().is_some()
+        self.shared.task.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     fn start(&mut self, label: &str, work: impl FnOnce(&Shared) -> Result<String, String> + Send + 'static) {
-        *self.shared.task.lock().unwrap() = Some(label.into());
-        *self.shared.message.lock().unwrap() = None;
+        {
+            let mut task = self.shared.task.lock().unwrap_or_else(|e| e.into_inner());
+            if task.is_some() {
+                return;
+            }
+            *task = Some(label.into());
+        }
+        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let result = work(&shared);
-            *shared.message.lock().unwrap() = Some(match result {
+            let _guard = TaskGuard(shared.clone());
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&shared))) {
+                Ok(r) => r,
+                Err(_) => Err("Background task stopped unexpectedly.".into()),
+            };
+            *shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some(match result {
                 Ok(s) => (false, s),
                 Err(e) => (true, e),
             });
-            *shared.task.lock().unwrap() = None;
         });
         self.checked = None;
     }
@@ -490,22 +522,49 @@ impl App {
 
         card(ui, |ui| {
             ui.label(RichText::new("Web & Phishing Shield (System-Wide DNS)").size(18.0).strong());
-            ui.label(
-                RichText::new(format!(
-                    "{} ({} domains loaded; fallback Quad9 9.9.9.9)",
-                    if self.web_enabled { "Blocking malicious and scam domains across all browsers" } else { "Off (command-line URL warnings only)" },
-                    self.domain_count
-                ))
-                .color(if self.web_enabled { SAFE } else { SOFT }),
-            );
+            let probed = self.shared.web_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (desc, color) = match probed {
+                Some((active, ref text)) => (text.clone(), if active { SAFE } else if self.web_enabled { WARN } else { SOFT }),
+                None => (
+                    format!(
+                        "{} ({} domains loaded; press Check health to probe 127.0.0.53)",
+                        if self.web_enabled { "Configured on" } else { "Off (command-line URL warnings only)" },
+                        self.domain_count
+                    ),
+                    if self.web_enabled { WARN } else { SOFT },
+                ),
+            };
+            ui.label(RichText::new(desc).color(color));
             ui.add_enabled_ui(!busy, |ui| {
-                if self.web_enabled {
-                    if ui.button("Disable Web Shield").clicked() {
-                        self.start("Disabling Web Shield", |_| web::disable());
+                ui.horizontal_wrapped(|ui| {
+                    if self.web_enabled {
+                        if ui.button("Disable Web Shield").clicked() {
+                            let shared = self.shared.clone();
+                            self.start("Disabling Web Shield", move |_| {
+                                let msg = web::disable()?;
+                                *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, web::status()));
+                                Ok(msg)
+                            });
+                        }
+                    } else if ui.add(primary("Enable Web Shield (Admin)", SAFE)).clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Enabling Web Shield", move |_| {
+                            let msg = web::enable()?;
+                            let ok = web::is_listening();
+                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok, msg.clone()));
+                            Ok(msg)
+                        });
                     }
-                } else if ui.add(primary("Enable Web Shield (Admin)", SAFE)).clicked() {
-                    self.start("Enabling Web Shield", |_| web::enable());
-                }
+                    if ui.button("Check health").clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Checking Web Shield listener", move |_| {
+                            let ok = web::is_listening();
+                            let msg = web::status();
+                            *shared.web_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok, msg.clone()));
+                            Ok(msg)
+                        });
+                    }
+                });
             });
         });
 
@@ -657,10 +716,11 @@ impl App {
                         if ui.add(primary("Disconnect", ALERT)).clicked() {
                             self.start("Disconnecting VPN", |_| vpn::disconnect_now());
                         }
-                    } else if self.vpn.imported && self.vpn.client_installed {
-                        if ui.add(primary("Connect", SAFE)).clicked() {
-                            self.start("Connecting VPN", |_| vpn::connect_now());
-                        }
+                    } else if self.vpn.imported
+                        && self.vpn.client_installed
+                        && ui.add(primary("Connect", SAFE)).clicked()
+                    {
+                        self.start("Connecting VPN", |_| vpn::connect_now());
                     }
                 });
             });
@@ -673,9 +733,37 @@ impl App {
         });
     }
 
+    fn lock_vault_now(&mut self) {
+        if let Ok(mut slot) = self.shared.vault.lock() {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.unlocked = None;
+        }
+        wipe_str(&mut self.vault_pass);
+        wipe_str(&mut self.vault_confirm);
+        wipe_str(&mut self.new_pass);
+        wipe_str(&mut self.new_notes);
+        wipe_str(&mut self.generated);
+        self.new_title.clear();
+        self.new_user.clear();
+        self.new_url.clear();
+        self.revealed.clear();
+        self.confirm_vault_delete = None;
+        self.shared.clear_vault_draft.store(false, Ordering::Relaxed);
+    }
+
     fn vault_page(&mut self, ui: &mut Ui) {
         let busy = self.busy();
-        let is_unlocked = self.shared.vault.lock().unwrap().is_some();
+        if self.shared.clear_vault_draft.swap(false, Ordering::AcqRel) {
+            self.new_title.clear();
+            self.new_user.clear();
+            wipe_str(&mut self.new_pass);
+            self.new_url.clear();
+            wipe_str(&mut self.new_notes);
+        }
+        let (vault_gen, is_unlocked) = match self.shared.vault.lock() {
+            Ok(slot) => (slot.generation, slot.unlocked.is_some()),
+            Err(_) => (0, false),
+        };
 
         card(ui, |ui| {
             ui.label(RichText::new("Password Generator").size(18.0).strong());
@@ -684,13 +772,13 @@ impl App {
                 if ui.button("Generate").clicked() {
                     match vault::generate_password(self.gen_len) {
                         Ok(pw) => self.generated = pw,
-                        Err(e) => *self.shared.message.lock().unwrap() = Some((true, e)),
+                        Err(e) => *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, e)),
                     }
                 }
                 if !self.generated.is_empty() {
                     if ui.button("Copy").clicked() {
                         ui.ctx().copy_text(self.generated.clone());
-                        *self.shared.message.lock().unwrap() = Some((false, "Generated password copied to clipboard".into()));
+                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, "Generated password copied to clipboard".into()));
                     }
                     ui.label(RichText::new(&self.generated).monospace());
                 }
@@ -712,15 +800,19 @@ impl App {
                 ui.add_enabled_ui(!busy, |ui| {
                     if ui.add(primary("Create vault", SAFE)).clicked() {
                         if self.vault_pass != self.vault_confirm {
-                            *self.shared.message.lock().unwrap() = Some((true, "The two passphrases differ.".into()));
+                            *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "The two passphrases differ.".into()));
                         } else {
-                            let master = self.vault_pass.clone();
+                            let master = ZeroString(self.vault_pass.clone());
                             wipe_str(&mut self.vault_pass);
                             wipe_str(&mut self.vault_confirm);
                             let shared = self.shared.clone();
                             self.start("Creating encrypted vault", move |_| {
-                                vault::create(&master)?;
-                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: vault::VaultData::default() });
+                                vault::create(&master.0)?;
+                                if let Ok(mut slot) = shared.vault.lock()
+                                    && slot.generation == vault_gen
+                                {
+                                    slot.unlocked = Some(UnlockedVault { master, data: vault::VaultData::default() });
+                                }
                                 Ok("Password vault created and unlocked. Do not lose your master passphrase.".into())
                             });
                         }
@@ -736,16 +828,20 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Master passphrase:");
                     let resp = ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_enabled_ui(!busy, |ui| {
                         if ui.add(primary("Unlock", SAFE)).clicked() || (enter && !self.vault_pass.is_empty()) {
-                            let master = self.vault_pass.clone();
+                            let master = ZeroString(self.vault_pass.clone());
                             wipe_str(&mut self.vault_pass);
                             let shared = self.shared.clone();
                             self.start("Unlocking password vault", move |_| {
-                                let data = vault::unlock(&master)?;
+                                let data = vault::unlock(&master.0)?;
                                 let count = data.entries.len();
-                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data });
+                                if let Ok(mut slot) = shared.vault.lock()
+                                    && slot.generation == vault_gen
+                                {
+                                    slot.unlocked = Some(UnlockedVault { master, data });
+                                }
                                 Ok(format!("Vault unlocked ({count} entries)."))
                             });
                         }
@@ -760,43 +856,41 @@ impl App {
                 ui.label(RichText::new("Vault is unlocked").size(18.0).strong().color(SAFE));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Lock vault").clicked() {
-                        *self.shared.vault.lock().unwrap() = None;
-                        self.revealed.clear();
-                        self.confirm_vault_delete = None;
-                        *self.shared.message.lock().unwrap() = Some((false, "Vault locked and wiped from memory.".into()));
+                        self.lock_vault_now();
+                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, "Vault locked.".into()));
                     }
                 });
             });
             ui.separator();
             ui.label(RichText::new("Add entry").strong());
-            ui.horizontal(|ui| {
-                ui.label("Title:");
-                ui.text_edit_singleline(&mut self.new_title);
-                ui.label("Username:");
-                ui.text_edit_singleline(&mut self.new_user);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Password:");
-                ui.add(egui::TextEdit::singleline(&mut self.new_pass).password(true));
-                if ui.button("Generate").clicked()
-                    && let Ok(pw) = vault::generate_password(self.gen_len)
-                {
-                    self.new_pass = pw;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("URL:");
-                ui.text_edit_singleline(&mut self.new_url);
-                ui.label("Notes:");
-                ui.text_edit_singleline(&mut self.new_notes);
-            });
             ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Title:");
+                    ui.text_edit_singleline(&mut self.new_title);
+                    ui.label("Username:");
+                    ui.text_edit_singleline(&mut self.new_user);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_pass).password(true));
+                    if ui.button("Generate").clicked()
+                        && let Ok(pw) = vault::generate_password(self.gen_len)
+                    {
+                        self.new_pass = pw;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("URL:");
+                    ui.text_edit_singleline(&mut self.new_url);
+                    ui.label("Notes:");
+                    ui.text_edit_singleline(&mut self.new_notes);
+                });
                 if ui.add(primary("Save entry", SAFE)).clicked() {
                     if self.new_title.trim().is_empty() || self.new_pass.is_empty() {
-                        *self.shared.message.lock().unwrap() = Some((true, "Title and password are required.".into()));
-                    } else {
+                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((true, "Title and password are required.".into()));
+                    } else if let Ok(id) = vault::new_id() {
                         let entry = vault::Entry {
-                            id: format!("{}-{}", store::now(), self.new_title.len()),
+                            id,
                             title: self.new_title.trim().to_owned(),
                             username: self.new_user.trim().to_owned(),
                             password: self.new_pass.clone(),
@@ -804,21 +898,18 @@ impl App {
                             notes: self.new_notes.trim().to_owned(),
                             updated: store::now(),
                         };
-                        self.new_title.clear();
-                        self.new_user.clear();
-                        wipe_str(&mut self.new_pass);
-                        self.new_url.clear();
-                        wipe_str(&mut self.new_notes);
-                        let master = self.shared.vault.lock().unwrap().as_ref().map(|v| v.master.clone());
+                        let master = self.shared.vault.lock().ok().and_then(|s| s.unlocked.as_ref().map(|v| ZeroString(v.master.0.clone())));
                         if let Some(master) = master {
                             let shared = self.shared.clone();
                             self.start("Encrypting and saving vault", move |_| {
-                                // Re-unlock fresh before saving so concurrent CLI additions are never lost.
-                                let mut fresh = vault::unlock(&master)?;
                                 let title = entry.title.clone();
-                                fresh.entries.push(entry);
-                                vault::save(&master, &fresh)?;
-                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: fresh });
+                                let fresh = vault::add_entry(&master.0, entry)?;
+                                if let Ok(mut slot) = shared.vault.lock()
+                                    && slot.generation == vault_gen
+                                {
+                                    slot.unlocked = Some(UnlockedVault { master, data: fresh });
+                                    shared.clear_vault_draft.store(true, Ordering::Release);
+                                }
                                 Ok(format!("Saved {title} to vault."))
                             });
                         }
@@ -827,18 +918,23 @@ impl App {
             });
         });
 
-        let snapshot: Vec<(String, String, String, String, String, String)> = self
+        // Do not clone hidden passwords on every frame; only reveal/copy on demand.
+        let snapshot: Vec<(String, String, String, String, String, Option<String>)> = self
             .shared
             .vault
             .lock()
-            .unwrap()
-            .as_ref()
-            .map(|v| {
-                v.data
-                    .entries
-                    .iter()
-                    .map(|e| (e.id.clone(), e.title.clone(), e.username.clone(), e.password.clone(), e.url.clone(), e.notes.clone()))
-                    .collect()
+            .ok()
+            .and_then(|slot| {
+                slot.unlocked.as_ref().map(|v| {
+                    v.data
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let shown_pw = self.revealed.contains(&e.id).then(|| e.password.clone());
+                            (e.id.clone(), e.title.clone(), e.username.clone(), e.url.clone(), e.notes.clone(), shown_pw)
+                        })
+                        .collect()
+                })
             })
             .unwrap_or_default();
 
@@ -850,7 +946,7 @@ impl App {
             });
             let q = self.vault_search.trim().to_lowercase();
             let mut shown = 0;
-            for (id, title, username, password, url, notes) in snapshot {
+            for (id, title, username, url, notes, revealed_pw) in snapshot {
                 if !q.is_empty() && !title.to_lowercase().contains(&q) && !username.to_lowercase().contains(&q) && !url.to_lowercase().contains(&q) {
                     continue;
                 }
@@ -869,9 +965,9 @@ impl App {
                     ui.label(RichText::new(&notes).small().color(SOFT));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let is_shown = self.revealed.contains(&id);
-                    if is_shown {
-                        ui.label(RichText::new(&password).monospace());
+                    if let Some(mut pw) = revealed_pw {
+                        ui.label(RichText::new(&pw).monospace());
+                        wipe_str(&mut pw);
                         if ui.button("Hide").clicked() {
                             self.revealed.remove(&id);
                         }
@@ -879,28 +975,36 @@ impl App {
                         self.revealed.insert(id.clone());
                     }
                     if ui.button("Copy password").clicked() {
-                        ui.ctx().copy_text(password.clone());
-                        *self.shared.message.lock().unwrap() = Some((false, format!("Copied password for {title}.")));
+                        let pw = self.shared.vault.lock().ok().and_then(|s| {
+                            s.unlocked.as_ref()?.data.entries.iter().find(|e| e.id == id).map(|e| e.password.clone())
+                        });
+                        if let Some(mut pw) = pw {
+                            ui.ctx().copy_text(pw.clone());
+                            wipe_str(&mut pw);
+                            *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, format!("Copied password for {title}.")));
+                        }
                     }
                     if !username.is_empty() && ui.button("Copy username").clicked() {
                         ui.ctx().copy_text(username.clone());
-                        *self.shared.message.lock().unwrap() = Some((false, format!("Copied username for {title}.")));
+                        *self.shared.message.lock().unwrap_or_else(|e| e.into_inner()) = Some((false, format!("Copied username for {title}.")));
                     }
                     ui.add_enabled_ui(!busy, |ui| {
                         if self.confirm_vault_delete.as_deref() == Some(id.as_str()) {
                             if ui.add(primary("Confirm delete", ALERT)).clicked() {
                                 self.confirm_vault_delete = None;
                                 self.revealed.remove(&id);
-                                let master = self.shared.vault.lock().unwrap().as_ref().map(|v| v.master.clone());
+                                let master = self.shared.vault.lock().ok().and_then(|s| s.unlocked.as_ref().map(|v| ZeroString(v.master.0.clone())));
                                 if let Some(master) = master {
                                     let shared = self.shared.clone();
                                     let del_id = id.clone();
                                     let del_title = title.clone();
                                     self.start("Updating vault", move |_| {
-                                        let mut fresh = vault::unlock(&master)?;
-                                        fresh.entries.retain(|e| e.id != del_id);
-                                        vault::save(&master, &fresh)?;
-                                        *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: fresh });
+                                        let fresh = vault::delete_entry(&master.0, &del_id)?;
+                                        if let Ok(mut slot) = shared.vault.lock()
+                                            && slot.generation == vault_gen
+                                        {
+                                            slot.unlocked = Some(UnlockedVault { master, data: fresh });
+                                        }
                                         Ok(format!("Deleted {del_title} from vault."))
                                     });
                                 }
@@ -965,7 +1069,7 @@ impl App {
                     self.refresh_startup();
                 }
             });
-            let data: Option<Result<(Vec<(String, String, &'static str, bool)>, Vec<optimize::DisabledItem>), String>> = self
+            let data: Option<Result<StartupRows, String>> = self
                 .shared
                 .startup
                 .lock()

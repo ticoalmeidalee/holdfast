@@ -79,7 +79,7 @@ fn decode(text: &str) -> Option<String> {
             bytes.push((bits >> count) as u8);
         }
     }
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
 }
 
@@ -504,7 +504,7 @@ pub fn ransomware_command(program: &Path, command: &str) -> Option<&'static str>
     let stem = program.file_stem()?.to_string_lossy().to_lowercase();
     let lower = command.replace(['"', '\''], "").to_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-    let has_word = |w: &str| tokens.iter().any(|&t| t == w);
+    let has_word = |w: &str| tokens.contains(&w);
     match stem.as_str() {
         "vssadmin" => {
             if has_word("delete") && has_word("shadows") {

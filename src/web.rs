@@ -5,9 +5,10 @@ use crate::{service, store, win};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_GEN_FAILURE};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -17,6 +18,11 @@ pub const LISTEN_IP: &str = "127.0.0.53";
 pub const LISTEN_ADDR: &str = "127.0.0.53:53";
 const FALLBACK_DNS: &str = "9.9.9.9";
 const UPSTREAMS: &[&str] = &["9.9.9.9:53", "1.1.1.1:53"];
+/// Lookups waiting on the internet at once. Beyond the second number they are refused, so a flood cannot pile up.
+const FORWARDERS: usize = 32;
+const MAX_IN_FLIGHT: usize = 64;
+/// Only Holdfast answers this name without an error. Real resolvers must say that nothing under .invalid exists.
+const PROBE_NAME: &str = "holdfast-probe.invalid";
 const ELEVATED: &str = "--elevated";
 const USAGE: &str = "use holdfast web enable, disable or status";
 
@@ -121,10 +127,8 @@ $adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Interfa
 $saved = @()
 foreach ($a in $adapters) {
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($a.InterfaceGuid)"
-    $staticNs = ''
-    if (Test-Path $regPath) {
-        $staticNs = (Get-ItemProperty -Path $regPath -Name NameServer -ErrorAction SilentlyContinue).NameServer
-    }
+    $key = Get-Item -Path $regPath -ErrorAction Stop
+    $staticNs = $key.GetValue('NameServer', $null)
     $staticList = @()
     if ($staticNs) {
         $staticList = @($staticNs -split '[,\s]+' | Where-Object { $_ -and $_ -ne $env:HF_LISTEN })
@@ -145,23 +149,29 @@ $ErrorActionPreference = 'Stop'
 $items = $env:HF_ADAPTERS_JSON | ConvertFrom-Json
 if ($items -isnot [System.Array]) { $items = @($items) }
 foreach ($item in $items) {
-    $adapter = Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq $item.guid -or $_.Name -eq $item.alias } | Select-Object -First 1
+    $adapter = if ($item.guid) {
+        Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq $item.guid } | Select-Object -First 1
+    } else {
+        Get-NetAdapter | Where-Object { $_.Name -eq $item.alias } | Select-Object -First 1
+    }
     if (-not $adapter) { continue }
     Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses @($env:HF_LISTEN, $env:HF_FALLBACK)
 }
 Clear-DnsClientCache
 "#;
 
-/// Restores saved DNS settings by InterfaceGuid (or alias fallback) and returns any unresolved entries as JSON.
+/// Restores saved DNS settings by InterfaceGuid exclusively (or alias fallback only for legacy GUID-less entries).
 const RESTORE_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $items = $env:HF_BACKUP_JSON | ConvertFrom-Json
 if ($items -isnot [System.Array]) { $items = @($items) }
 $unresolved = @()
 foreach ($item in $items) {
-    $adapter = Get-NetAdapter | Where-Object {
-        ($item.guid -and $_.InterfaceGuid -eq $item.guid) -or $_.Name -eq $item.alias
-    } | Select-Object -First 1
+    $adapter = if ($item.guid) {
+        Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq $item.guid } | Select-Object -First 1
+    } else {
+        Get-NetAdapter | Where-Object { $_.Name -eq $item.alias } | Select-Object -First 1
+    }
     if (-not $adapter) {
         $unresolved += $item
         continue
@@ -198,12 +208,56 @@ pub fn command(args: &[String]) -> Result<String, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Active,
+    /// Holdfast answers, but has no domains to block.
+    NoDomains,
+    Down,
+}
+
+/// Asks the listener itself. The service has its own domain list, which other accounts cannot read.
+fn probe(addr: &str) -> Health {
+    let ask = || {
+        let query = build_query(0x4846, PROBE_NAME);
+        let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
+        sock.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        sock.connect(addr).ok()?;
+        sock.send(&query).ok()?;
+        let mut buf = [0u8; 512];
+        let n = sock.recv(&mut buf).ok()?;
+        matches_query(&query, query.len(), &buf[..n]).then_some(buf[3] & 0x0F)
+    };
+    match ask() {
+        Some(0) => Health::Active,
+        Some(REFUSED) => Health::NoDomains,
+        _ => Health::Down,
+    }
+}
+
+/// True when Holdfast's own DNS listener answers right now, whatever the settings say.
+pub fn is_listening() -> bool {
+    probe(LISTEN_ADDR) != Health::Down
+}
+
 pub fn status() -> String {
-    let count = Domains::load().len();
     if is_enabled() {
-        format!("Web Shield is configured on (DNS {LISTEN_IP}, fallback {FALLBACK_DNS}, {count} blocked domains).")
-    } else {
-        format!("Web Shield is off (URL warnings only, {count} domains loaded). Run holdfast web enable to block across browsers.")
+        return describe(probe(LISTEN_ADDR));
+    }
+    let count = Domains::load().len();
+    format!("Web Shield is off (URL warnings only, {count} domains loaded). Run holdfast web enable to block across browsers.")
+}
+
+/// Says how a configured shield is really doing.
+fn describe(health: Health) -> String {
+    match health {
+        Health::Active => format!("Web Shield is active: blocking listed domains on {LISTEN_IP}, with {FALLBACK_DNS} as fallback."),
+        Health::NoDomains => format!(
+            "Web Shield is degraded: it answers on {LISTEN_IP}, but its domain list is empty, so nothing is blocked until protection downloads one."
+        ),
+        Health::Down => format!(
+            "Web Shield is degraded: it is configured, but nothing answers on {LISTEN_IP}, so sites load unfiltered through {FALLBACK_DNS}. Check that protection is on."
+        ),
     }
 }
 
@@ -214,7 +268,14 @@ pub fn enable() -> Result<String, String> {
         println!("Windows will now ask for administrator permission.");
         elevate("enable").map_err(|e| explain(true, &e))?;
     }
-    Ok(format!("Web Shield is on. Browsers now filter domains through Holdfast ({LISTEN_IP}) with Quad9 fallback."))
+    // Running protection picks the change up within a second or two.
+    for _ in 0..15 {
+        if is_listening() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(status())
 }
 
 pub fn disable() -> Result<String, String> {
@@ -249,7 +310,11 @@ fn merge_backups(existing: Vec<AdapterBackup>, discovered: Vec<AdapterBackup>) -
     let mut merged = existing;
     for cand in discovered {
         let already = merged.iter().any(|e| {
-            (!cand.guid.is_empty() && e.guid.eq_ignore_ascii_case(&cand.guid)) || e.alias.eq_ignore_ascii_case(&cand.alias)
+            if !cand.guid.is_empty() && !e.guid.is_empty() {
+                e.guid.eq_ignore_ascii_case(&cand.guid)
+            } else {
+                e.guid.is_empty() && cand.guid.is_empty() && e.alias.eq_ignore_ascii_case(&cand.alias)
+            }
         });
         if !already {
             merged.push(cand);
@@ -443,6 +508,23 @@ pub fn parse_query_name(packet: &[u8]) -> Option<(String, usize)> {
     Some((labels.join("."), pos + 4))
 }
 
+const SERVFAIL: u8 = 2;
+const REFUSED: u8 = 5;
+
+/// A plain question for the IPv4 address of `domain`.
+fn build_query(id: u16, domain: &str) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.split('.') {
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    pkt
+}
+
 fn error_response(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
@@ -470,44 +552,55 @@ pub fn nxdomain_response(query: &[u8], question_end: usize) -> Option<Vec<u8>> {
     Some(resp)
 }
 
-/// RFC 5452 validation: verifies transaction ID, QR=1 response flag, and echoed question section.
+/// RFC 5452 validation: verifies transaction ID, QR=1 response flag, matching opcode, and exact question match
+/// (case-insensitive QNAME, exact binary QTYPE and QCLASS).
 fn matches_query(query: &[u8], qend: usize, reply: &[u8]) -> bool {
-    if reply.len() < 12 || reply[0..2] != query[0..2] || reply[2] & 0x80 == 0 {
+    if reply.len() < 12 || qend < 16 || query.len() < qend {
+        return false;
+    }
+    if reply[0..2] != query[0..2] || reply[2] & 0x80 == 0 || (reply[2] & 0x78) != (query[2] & 0x78) {
         return false;
     }
     let qdcount = u16::from_be_bytes([reply[4], reply[5]]);
+    let rcode = reply[3] & 0x0F;
     if qdcount == 0 {
-        return true;
+        return matches!(rcode, 1 | 4); // FORMERR or NOTIMP may omit question
     }
-    qdcount == 1 && reply.len() >= qend && reply[12..qend].eq_ignore_ascii_case(&query[12..qend])
+    if qdcount != 1 || reply.len() < qend {
+        return false;
+    }
+    let qname_end = qend - 4;
+    reply[12..qname_end].eq_ignore_ascii_case(&query[12..qname_end]) && reply[qname_end..qend] == query[qname_end..qend]
 }
 
 /// Handles one DNS UDP packet: rejects malformed/multi-question packets, returns NXDOMAIN for blocked domains,
-/// or forwards validated queries to connected upstream resolvers.
-pub fn handle_dns_packet<F>(
+/// answers the health probe, and hands validated queries (with their question end) to `forward`.
+pub fn handle_dns_packet(
     packet: &[u8],
     domains: &Domains,
-    upstreams: &[&str],
-    mut on_block: F,
-) -> Option<Vec<u8>>
-where
-    F: FnMut(&str, &str),
-{
+    forward: impl FnOnce(&[u8], usize) -> Option<Vec<u8>>,
+    mut on_block: impl FnMut(&str, &str),
+) -> Option<Vec<u8>> {
     if packet.len() < 12 || packet[2] & 0x80 != 0 {
         return None;
     }
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
     if qdcount > 1 {
-        return error_response(packet, 4); // NOTIMP for multi-question queries
+        return error_response(packet, 1); // FORMERR per RFC 9619 §4 for multi-question standard queries
     }
     let Some((qname, qend)) = parse_query_name(packet) else {
         return error_response(packet, 1); // FORMERR instead of blindly forwarding unparsed packets
     };
+    if qname == PROBE_NAME {
+        let mut resp = nxdomain_response(packet, qend)?;
+        resp[3] = 0x80 | if domains.len() == 0 { REFUSED } else { 0 };
+        return Some(resp);
+    }
     if let Some(matched) = domains.is_blocked(&qname) {
         on_block(&qname, matched);
         return nxdomain_response(packet, qend);
     }
-    forward_dns(packet, qend, upstreams)
+    forward(packet, qend)
 }
 
 fn forward_dns(packet: &[u8], qend: usize, upstreams: &[&str]) -> Option<Vec<u8>> {
@@ -529,6 +622,54 @@ fn forward_dns(packet: &[u8], qend: usize, upstreams: &[&str]) -> Option<Vec<u8>
     None
 }
 
+/// The listening socket and the threads that wait for upstream resolvers, so that a slow one never holds up the rest.
+struct Listener {
+    sock: Arc<UdpSocket>,
+    pool: rayon::ThreadPool,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Listener {
+    fn bind(addr: &str) -> io::Result<Self> {
+        let sock = UdpSocket::bind(addr)?;
+        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(FORWARDERS).build().map_err(io::Error::other)?;
+        Ok(Self { sock: Arc::new(sock), pool, in_flight: Arc::default() })
+    }
+
+    /// Answers right away, except for lookups that go upstream. Those are answered later from the pool.
+    fn answer(&self, packet: &[u8], peer: SocketAddr, domains: &Domains, upstreams: &'static [&'static str], mut on_block: impl FnMut(&str, &str)) {
+        let mut blocked = None;
+        let forward = |packet: &[u8], qend| {
+            // Only this thread adds, so the limit cannot be overshot.
+            if self.in_flight.load(Relaxed) >= MAX_IN_FLIGHT {
+                return error_response(packet, SERVFAIL);
+            }
+            self.in_flight.fetch_add(1, Relaxed);
+            // Weak, so that waiting lookups do not keep the port taken after the shield is turned off.
+            let (packet, sock, in_flight) = (packet.to_vec(), Arc::downgrade(&self.sock), self.in_flight.clone());
+            self.pool.spawn(move || {
+                let reply = forward_dns(&packet, qend, upstreams);
+                in_flight.fetch_sub(1, Relaxed);
+                if let (Some(reply), Some(sock)) = (reply, sock.upgrade()) {
+                    let _ = sock.send_to(&reply, peer);
+                }
+            });
+            None
+        };
+        let reply = handle_dns_packet(packet, domains, forward, |qname, matched| {
+            blocked = Some((qname.to_string(), matched.to_string()));
+        });
+        if let Some(reply) = reply {
+            let _ = self.sock.send_to(&reply, peer);
+        }
+        // Reported after the reply, because showing a notification takes time.
+        if let Some((qname, matched)) = blocked {
+            on_block(&qname, &matched);
+        }
+    }
+}
+
 /// Runs the local DNS Web Shield loop until `stop` becomes true or `should_run` returns false.
 pub fn run_dns_loop(
     bind_addr: &str,
@@ -538,22 +679,21 @@ pub fn run_dns_loop(
     on_block: impl Fn(&str, &str),
 ) {
     let mut recent_alerts: HashMap<String, Instant> = HashMap::new();
-    let mut socket: Option<UdpSocket> = None;
+    let mut listener: Option<Listener> = None;
     let mut bind_warned = false;
     let mut buf = [0u8; 4096];
 
     while !stop.load(Relaxed) {
         if !should_run() {
-            socket = None;
+            listener = None;
             bind_warned = false;
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
-        if socket.is_none() {
-            match UdpSocket::bind(bind_addr) {
-                Ok(s) => {
-                    let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
-                    socket = Some(s);
+        if listener.is_none() {
+            match Listener::bind(bind_addr) {
+                Ok(l) => {
+                    listener = Some(l);
                     bind_warned = false;
                 }
                 Err(e) => {
@@ -566,19 +706,16 @@ pub fn run_dns_loop(
                 }
             }
         }
-        let Some(sock) = socket.as_ref() else { continue };
-        let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
+        let Some(live) = listener.as_ref() else { continue };
+        let Ok((n, peer)) = live.sock.recv_from(&mut buf) else { continue };
         let engine = current_domains();
-        let response = handle_dns_packet(&buf[..n], &engine.domains, UPSTREAMS, |qname, matched| {
+        live.answer(&buf[..n], peer, &engine.domains, UPSTREAMS, |qname, matched| {
             let now = Instant::now();
             recent_alerts.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
             if recent_alerts.insert(qname.to_string(), now).is_none() {
                 on_block(qname, matched);
             }
         });
-        if let Some(reply) = response {
-            let _ = sock.send_to(&reply, peer);
-        }
     }
 }
 
@@ -586,7 +723,7 @@ pub fn run_dns_loop(
 fn serve_one_test_packet(sock: &UdpSocket, domains: &Domains, upstreams: &[&str]) -> Option<std::net::SocketAddr> {
     let mut buf = [0u8; 512];
     let (n, peer) = sock.recv_from(&mut buf).ok()?;
-    let reply = handle_dns_packet(&buf[..n], domains, upstreams, |_, _| {})?;
+    let reply = handle_dns_packet(&buf[..n], domains, |packet, qend| forward_dns(packet, qend, upstreams), |_, _| {})?;
     sock.send_to(&reply, peer).ok()?;
     Some(peer)
 }
@@ -594,19 +731,6 @@ fn serve_one_test_packet(sock: &UdpSocket, domains: &Domains, upstreams: &[&str]
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn build_query(id: u16, domain: &str) -> Vec<u8> {
-        let mut pkt = Vec::new();
-        pkt.extend_from_slice(&id.to_be_bytes());
-        pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        for label in domain.split('.') {
-            pkt.push(label.len() as u8);
-            pkt.extend_from_slice(label.as_bytes());
-        }
-        pkt.push(0);
-        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
-        pkt
-    }
 
     #[test]
     fn checks_url_hosts_only() {
@@ -643,14 +767,14 @@ mod tests {
         let mut ptr_pkt = q.clone();
         ptr_pkt[12] = 0xC0;
         assert!(parse_query_name(&ptr_pkt).is_none());
-        // Multi-question packet gets NOTIMP (4) instead of forwarding.
+        // Multi-question packet gets FORMERR (1) per RFC 9619 §4 instead of forwarding.
         let mut multi = q.clone();
         multi[5] = 2;
         let domains = Domains::parse("bad.example\n").unwrap();
-        let multi_resp = handle_dns_packet(&multi, &domains, &[], |_, _| {}).unwrap();
-        assert_eq!(multi_resp[3] & 0x0F, 4);
+        let multi_resp = handle_dns_packet(&multi, &domains, |_, _| None, |_, _| {}).unwrap();
+        assert_eq!(multi_resp[3] & 0x0F, 1);
         // Malformed query gets FORMERR (1) instead of forwarding.
-        let form_resp = handle_dns_packet(&ptr_pkt, &domains, &[], |_, _| {}).unwrap();
+        let form_resp = handle_dns_packet(&ptr_pkt, &domains, |_, _| None, |_, _| {}).unwrap();
         assert_eq!(form_resp[3] & 0x0F, 1);
     }
 
@@ -709,5 +833,111 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert!(merged[0].dhcp, "original DHCP flag for GUID {{1}} must be preserved");
         assert_eq!(merged[1].guid, "{2}");
+    }
+
+    /// An upstream that takes questions and never answers.
+    fn stalled_upstream() -> (UdpSocket, &'static [&'static str]) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr: &'static str = sock.local_addr().unwrap().to_string().leak();
+        (sock, vec![addr].leak())
+    }
+
+    fn client() -> (UdpSocket, SocketAddr) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    #[test]
+    fn a_stalled_upstream_does_not_delay_blocked_domains() {
+        let domains = Domains::parse("malware.invalid\n").unwrap();
+        let (upstream, upstreams) = stalled_upstream();
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let (client, peer) = client();
+        let mut buf = [0u8; 512];
+
+        let began = Instant::now();
+        for id in 0..8 {
+            listener.answer(&build_query(id, "safe.example"), peer, &domains, upstreams, |_, _| {});
+        }
+        listener.answer(&build_query(0xABCD, "drop.malware.invalid"), peer, &domains, upstreams, |_, _| {});
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        // One upstream wait is 1.5 seconds.
+        assert!(began.elapsed() < Duration::from_secs(1), "took {:?}", began.elapsed());
+        assert_eq!((&buf[..2], buf[3] & 0x0F), (&[0xAB, 0xCD][..], 3));
+        assert!(n >= 12);
+        // Every lookup reached the upstream while the others were still waiting.
+        for _ in 0..8 {
+            upstream.recv_from(&mut buf).unwrap();
+        }
+        assert!(began.elapsed() < Duration::from_millis(1400), "took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_flood_is_refused_once_the_limit_is_reached() {
+        let domains = Domains::parse("malware.invalid\n").unwrap();
+        let (_upstream, upstreams) = stalled_upstream();
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let (client, peer) = client();
+        for id in 0..=MAX_IN_FLIGHT as u16 {
+            listener.answer(&build_query(id, "safe.example"), peer, &domains, upstreams, |_, _| {});
+        }
+        assert_eq!(listener.in_flight.load(Relaxed), MAX_IN_FLIGHT);
+        let mut buf = [0u8; 512];
+        client.recv_from(&mut buf).unwrap();
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), MAX_IN_FLIGHT as u16);
+        assert_eq!(buf[3] & 0x0F, SERVFAIL);
+    }
+
+    #[test]
+    fn forwarded_answers_come_back_from_the_pool() {
+        let domains = Domains::parse("malware.invalid\n").unwrap();
+        let (upstream, upstreams) = stalled_upstream();
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let (client, peer) = client();
+        listener.answer(&build_query(7, "safe.example"), peer, &domains, upstreams, |_, _| {});
+        let mut buf = [0u8; 512];
+        let (n, from) = upstream.recv_from(&mut buf).unwrap();
+        buf[2] |= 0x80;
+        upstream.send_to(&buf[..n], from).unwrap();
+        let (n, from) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(from, listener.sock.local_addr().unwrap());
+        assert!(matches_query(&build_query(7, "safe.example"), n, &buf[..n]));
+        assert_eq!(listener.in_flight.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn the_probe_tells_a_working_shield_from_an_empty_dead_or_foreign_one() {
+        // Answers one question the way `reply` says, and returns what the probe makes of it.
+        let probed = |reply: fn(&[u8]) -> Option<Vec<u8>>| {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let (n, peer) = server.recv_from(&mut buf).unwrap();
+                if let Some(reply) = reply(&buf[..n]) {
+                    server.send_to(&reply, peer).unwrap();
+                }
+            });
+            let health = probe(&addr);
+            thread.join().unwrap();
+            health
+        };
+        assert_eq!(probed(|q| handle_dns_packet(q, &Domains::parse("a.invalid").unwrap(), |_, _| None, |_, _| {})), Health::Active);
+        assert_eq!(probed(|q| handle_dns_packet(q, &Domains::default(), |_, _| None, |_, _| {})), Health::NoDomains);
+        assert_eq!(probed(|q| nxdomain_response(q, q.len())), Health::Down, "another DNS server");
+        assert_eq!(probed(|_| None), Health::Down, "silence");
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        assert_eq!(probe(&closed), Health::Down, "nothing there");
+    }
+
+    #[test]
+    fn status_never_calls_a_configured_but_dead_shield_active() {
+        assert!(describe(Health::Active).contains("active"));
+        for health in [Health::NoDomains, Health::Down] {
+            assert!(describe(health).contains("degraded") && !describe(health).contains("active"));
+        }
     }
 }
