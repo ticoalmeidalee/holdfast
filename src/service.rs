@@ -52,6 +52,10 @@ fn explain(install: bool, e: &io::Error) -> String {
     match e.raw_os_error().map(|c| c as u32) {
         Some(ERROR_CANCELLED) => format!("the administrator prompt was declined, so the service was not {what}"),
         Some(ERROR_ACCESS_DENIED) => format!("the service was not {what}, because Windows refused administrator access"),
+        // All that is left of an error without a Windows code, once it has passed through the elevated copy.
+        Some(ERROR_GEN_FAILURE) if install => {
+            format!("the service could not be fully {what}. Holdfast's activity list has the details")
+        }
         _ => format!("the service could not be fully {what}: {e}"),
     }
 }
@@ -140,41 +144,148 @@ fn installed_exe() -> io::Result<PathBuf> {
 fn install_now() -> io::Result<()> {
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let exe = installed_exe()?;
-    let old = match open(&manager, SERVICE_ALL_ACCESS) {
-        Ok(s) => Some(s),
-        Err(e) if is_error(&e, ERROR_SERVICE_DOES_NOT_EXIST) => None,
-        Err(e) => return Err(e),
-    };
-    if let Some(s) = &old {
-        stop(s)?;
-    }
-    if let Err(e) = copy_to(&exe) {
-        // A failed upgrade must not leave the PC without the protection it had.
-        if let Some(s) = &old {
-            let _ = start(s);
-        }
-        return Err(e);
-    }
     let (name, title) = (win::wide(NAME), win::wide("Holdfast antivirus"));
     let run = win::wide(format!("\"{}\" service", exe.display()));
-    // SAFETY: every string outlives the call that uses it.
-    let service = unsafe {
-        match old {
-            Some(s) => {
-                check(ChangeServiceConfigW(
-                    s.0, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, run.as_ptr(),
-                    null(), null_mut(), null(), null(), null(), title.as_ptr(),
-                ))?;
-                s
-            }
-            None => Handle::new(CreateServiceW(
-                manager.0, name.as_ptr(), title.as_ptr(), SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, run.as_ptr(), null(), null_mut(), null(), null(), null(),
-            ))?,
+    let service = match open(&manager, SERVICE_ALL_ACCESS) {
+        Ok(s) => s,
+        Err(e) if is_error(&e, ERROR_SERVICE_DOES_NOT_EXIST) => {
+            copy_to(&exe)?;
+            // SAFETY: every string outlives the call.
+            let service = Handle::new(unsafe {
+                CreateServiceW(
+                    manager.0, name.as_ptr(), title.as_ptr(), SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, run.as_ptr(), null(), null_mut(), null(), null(), null(),
+                )
+            })?;
+            restart_on_failure(&service)?;
+            return start(&service);
         }
+        Err(e) => return Err(e),
     };
-    restart_on_failure(&service)?;
-    start(&service)
+    let before = Settings::read(&service)?;
+    let install = || {
+        stop(&service)?;
+        copy_to(&exe)?;
+        // SAFETY: every string outlives the call.
+        check(unsafe {
+            ChangeServiceConfigW(
+                service.0, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, run.as_ptr(),
+                null(), null_mut(), null(), null(), null(), title.as_ptr(),
+            )
+        })?;
+        restart_on_failure(&service)?;
+        start(&service)
+    };
+    let restart = || if before.disabled() { Ok(()) } else { start(&service) };
+    upgrade(&exe, install, || stop(&service), || before.restore(&service), restart)
+        .inspect_err(|e| store::log_event("warning", format!("The service could not be upgraded: {e}")))
+}
+
+/// Where the working version waits until a new one runs.
+fn kept_exe(exe: &Path) -> PathBuf {
+    exe.with_extension("exe.previous")
+}
+
+/// Runs `install`, which replaces `exe` and returns once the new service runs. If any part of it fails, the PC gets
+/// back the protection it had: the old file, then the old settings through `restore`, then `restart`.
+fn upgrade(
+    exe: &Path,
+    install: impl FnOnce() -> io::Result<()>,
+    stop: impl FnOnce() -> io::Result<()>,
+    restore: impl FnOnce() -> io::Result<()>,
+    restart: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let kept = kept_exe(exe);
+    // One that is there already is from an upgrade that was cut off. `exe` may then be a version that never ran.
+    if !kept.try_exists()? && exe.try_exists()? {
+        store::write_atomic(&kept, &std::fs::read(exe)?)?;
+    }
+    let Err(why) = install() else {
+        let _ = std::fs::remove_file(&kept);
+        return Ok(());
+    };
+    // Each step is tried even when one before it failed, because a running old version matters most.
+    let steps = [stop(), put_back(&kept, exe), restore(), restart()];
+    let failed: Vec<_> = steps.into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect();
+    if failed.is_empty() {
+        return Err(why);
+    }
+    Err(io::Error::other(format!("{why}. Going back to the previous version failed too: {}", failed.join("; "))))
+}
+
+fn put_back(kept: &Path, exe: &Path) -> io::Result<()> {
+    if !kept.try_exists()? {
+        return Ok(()); // There was no file before.
+    }
+    // Not replaced yet, or by the same version. It may still be running, and then it cannot be replaced.
+    if std::fs::read(exe).is_ok_and(|now| std::fs::read(kept).is_ok_and(|old| old == now)) {
+        return std::fs::remove_file(kept);
+    }
+    retry(|| std::fs::rename(kept, exe))
+}
+
+/// What an upgrade changes about an installed service, exactly as Windows returned it.
+struct Settings {
+    config: Vec<u64>,
+    recovery: Vec<u64>,
+    also_errors: Vec<u64>,
+}
+
+impl Settings {
+    fn read(service: &Handle) -> io::Result<Self> {
+        // SAFETY: `query` passes a buffer of the size it gives.
+        let extra = |level| query(|buf, len, need| unsafe { QueryServiceConfig2W(service.0, level, buf, len, need) });
+        Ok(Self {
+            config: query(|buf, len, need| unsafe { QueryServiceConfigW(service.0, buf.cast(), len, need) })?,
+            recovery: extra(SERVICE_CONFIG_FAILURE_ACTIONS)?,
+            also_errors: extra(SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)?,
+        })
+    }
+
+    fn config(&self) -> &QUERY_SERVICE_CONFIGW {
+        // SAFETY: Windows filled the buffer with this structure. The strings it points to are in the buffer too.
+        unsafe { &*self.config.as_ptr().cast() }
+    }
+
+    fn disabled(&self) -> bool {
+        self.config().dwStartType == SERVICE_DISABLED
+    }
+
+    /// The old recovery policy in the form that sets it again. `none` only has to be a valid address.
+    fn recovery(&self, none: &mut SC_ACTION) -> SERVICE_FAILURE_ACTIONSW {
+        // SAFETY: as in `config`.
+        let mut actions: SERVICE_FAILURE_ACTIONSW = unsafe { std::ptr::read(self.recovery.as_ptr().cast()) };
+        if actions.cActions == 0 {
+            actions.lpsaActions = none; // Windows would take null as "leave the new policy in place".
+        }
+        actions
+    }
+
+    fn restore(&self, service: &Handle) -> io::Result<()> {
+        let (old, mut none) = (self.config(), SC_ACTION::default());
+        let recovery = self.recovery(&mut none);
+        // SAFETY: everything passed lies in the buffers of `self` or in locals, which outlive the calls.
+        let results = unsafe {
+            [
+                check(ChangeServiceConfigW(
+                    service.0, old.dwServiceType, old.dwStartType, old.dwErrorControl, old.lpBinaryPathName,
+                    null(), null_mut(), null(), null(), null(), old.lpDisplayName,
+                )),
+                check(ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery as *const _ as _)),
+                check(ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, self.also_errors.as_ptr().cast())),
+            ]
+        };
+        results.into_iter().collect()
+    }
+}
+
+/// Asks Windows for the size first. Made of u64, because the structures hold pointers.
+fn query(get: impl Fn(*mut u8, u32, &mut u32) -> i32) -> io::Result<Vec<u64>> {
+    let mut len = 0;
+    get(null_mut(), 0, &mut len);
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    check(get(buf.as_mut_ptr().cast(), len, &mut len))?;
+    Ok(buf)
 }
 
 fn uninstall_now() -> io::Result<()> {
@@ -216,6 +327,7 @@ fn uninstall_now() -> io::Result<()> {
     // Fails when this very file is running. The caller tells the user what is left.
     let exe = installed_exe()?;
     let _ = retry(|| std::fs::remove_file(&exe));
+    let _ = std::fs::remove_file(kept_exe(&exe));
     let _ = std::fs::remove_dir(exe.parent().unwrap());
     if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) }
 }
@@ -256,7 +368,11 @@ fn restart_on_failure(service: &Handle) -> io::Result<()> {
 }
 
 fn start(service: &Handle) -> io::Result<()> {
-    check(unsafe { StartServiceW(service.0, 0, null()) })?;
+    // Windows may have restarted it by itself after a failure.
+    match check(unsafe { StartServiceW(service.0, 0, null()) }) {
+        Err(e) if !is_error(&e, ERROR_SERVICE_ALREADY_RUNNING) => return Err(e),
+        _ => {}
+    }
     wait_for(service, SERVICE_RUNNING)
 }
 
@@ -394,6 +510,7 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -436,6 +553,117 @@ mod tests {
     fn failures_are_explained() {
         assert!(explain(true, &os_error(ERROR_CANCELLED)).contains("declined"));
         assert!(explain(false, &os_error(ERROR_ACCESS_DENIED)).contains("refused administrator access"));
+        assert!(explain(true, &os_error(ERROR_GEN_FAILURE)).contains("activity list"));
+    }
+
+    /// A pretend PC: the installed file is real, the rest of the service is not.
+    struct Pc {
+        exe: PathBuf,
+        settings: RefCell<&'static str>,
+        running: RefCell<Option<String>>,
+    }
+
+    impl Pc {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("holdfast-upgrade-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("holdfast.exe");
+            std::fs::write(&exe, "old").unwrap();
+            Self { exe, settings: "old".into(), running: Some("old".into()).into() }
+        }
+        fn installed(&self) -> String {
+            std::fs::read_to_string(&self.exe).unwrap()
+        }
+        /// Upgrades to "new", failing at the given step.
+        fn upgrade(&self, fail: &str) -> io::Result<()> {
+            let step = |name: &str| if name == fail { Err(os_error(ERROR_SERVICE_REQUEST_TIMEOUT)) } else { Ok(()) };
+            let stop = || {
+                step("stop")?;
+                self.running.replace(None);
+                Ok(())
+            };
+            let restart = || {
+                self.running.replace(Some(self.installed()));
+                step("restart")
+            };
+            let install = || {
+                stop()?;
+                step("copy")?;
+                std::fs::write(&self.exe, "new")?;
+                step("configure")?;
+                self.settings.replace("new");
+                step("recovery")?;
+                assert!(kept_exe(&self.exe).exists(), "the old version is kept until the new one runs");
+                self.running.replace(Some("new".into()));
+                step("start")
+            };
+            let restore = || {
+                self.settings.replace("old");
+                Ok(())
+            };
+            upgrade(&self.exe, install, stop, restore, restart)
+        }
+        fn state(&self) -> (String, &'static str, Option<String>, bool) {
+            (self.installed(), *self.settings.borrow(), self.running.borrow().clone(), kept_exe(&self.exe).exists())
+        }
+    }
+
+    impl Drop for Pc {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.exe.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_upgrade_that_fails_anywhere_brings_the_old_version_back() {
+        for step in ["start", "recovery", "configure", "copy"] {
+            let pc = Pc::new(step);
+            let error = pc.upgrade(step).unwrap_err();
+            assert!(is_error(&error, ERROR_SERVICE_REQUEST_TIMEOUT), "{step}: the reason is reported, not {error}");
+            assert_eq!(pc.state(), ("old".into(), "old", Some("old".into()), false), "{step}");
+        }
+        let pc = Pc::new("works");
+        pc.upgrade("").unwrap();
+        assert_eq!(pc.state(), ("new".into(), "new", Some("new".into()), false));
+    }
+
+    #[test]
+    fn an_upgrade_after_one_that_was_cut_off_goes_back_to_the_version_that_worked() {
+        let pc = Pc::new("cut-off");
+        std::fs::write(kept_exe(&pc.exe), "old").unwrap();
+        std::fs::write(&pc.exe, "never ran").unwrap();
+        pc.upgrade("start").unwrap_err();
+        assert_eq!(pc.state(), ("old".into(), "old", Some("old".into()), false));
+    }
+
+    #[test]
+    fn a_failed_way_back_is_reported_and_does_not_skip_the_rest() {
+        let pc = Pc::new("stuck");
+        let error = pc.upgrade("stop").unwrap_err().to_string();
+        assert!(error.contains("Going back to the previous version failed too"), "{error}");
+        assert_eq!(pc.state(), ("old".into(), "old", Some("old".into()), false));
+    }
+
+    #[test]
+    fn the_settings_of_a_service_are_read_and_can_be_set_again() {
+        // Only reads. Every Windows has the event log service, and every user may ask about it.
+        let manager = manager(SC_MANAGER_CONNECT).unwrap();
+        let service = unsafe { OpenServiceW(manager.0, win::wide("EventLog").as_ptr(), SERVICE_QUERY_CONFIG) };
+        let mut settings = Settings::read(&Handle::new(service).unwrap()).unwrap();
+        // SAFETY: Windows ends the string with a zero.
+        let path = unsafe {
+            let start = settings.config().lpBinaryPathName;
+            let len = (0..).take_while(|&i| *start.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(start, len))
+        };
+        assert!(path.to_lowercase().contains("svchost.exe"), "{path}");
+        assert!(!settings.disabled());
+        let mut none = SC_ACTION::default();
+        assert!(settings.recovery(&mut none).cActions > 0, "it has a recovery policy");
+        // A service without a policy: null would leave the policy of the failed upgrade in place.
+        settings.recovery.fill(0);
+        assert!(!settings.recovery(&mut none).lpsaActions.is_null());
     }
 
     #[test]

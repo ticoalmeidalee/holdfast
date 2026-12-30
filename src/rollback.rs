@@ -12,7 +12,7 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION, SetKernelObjectSecurity,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_READ_ATTRIBUTES, REPLACEFILE_WRITE_THROUGH, ReplaceFileW, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH, ReplaceFileW, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -357,7 +357,7 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
             continue;
         }
         if entry.file_type().is_file() {
-            if guard::ransom::is_canary(path) {
+            if guard::ransom::is_untouched_canary(path) {
                 summary.skipped += 1;
                 continue;
             }
@@ -468,9 +468,10 @@ fn create_temp(dest: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 /// Streams `source` into a private temp file beside `dest`, then either atomically replaces `dest` via
-/// `ReplaceFileW` (preserving NTFS ACLs/metadata and moving the live file + alternate streams intact to `backup`)
-/// or, when `dest` did not exist, renames into place with the permissions the file had in the snapshot.
-fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> io::Result<()> {
+/// `ReplaceFileW` (preserving NTFS ACLs/metadata and moving the live file + alternate streams intact to a versioned
+/// backup) or, when `dest` did not `exist`, moves it into place with the permissions the file had in the snapshot.
+/// Fails with `AlreadyExists`, changing nothing, when `dest` was created in the meantime.
+fn stream_replace_atomic(source: &Path, dest: &Path, exists: bool) -> io::Result<()> {
     let (tmp, mut out) = create_temp(dest)?;
     let res = (|| {
         let mut inp = File::open(source)?;
@@ -483,14 +484,15 @@ fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> i
             out.write_all(&buf[..n])?;
         }
         out.sync_all()?;
-        if backup.is_none() {
+        if !exists {
             copy_permissions(&inp, &out)?;
         }
         drop(out);
-        if let Some(backup_path) = backup {
+        if exists {
             let dst_w = win::wide(dest);
             let tmp_w = win::wide(&tmp);
-            let bak_w = win::wide(backup_path);
+            // Chosen only now, because ReplaceFileW overwrites a backup that appeared during the copy.
+            let bak_w = win::wide(next_backup_path(dest)?);
             // SAFETY: all wide buffers are null-terminated and outlive the call.
             let ok = unsafe {
                 ReplaceFileW(
@@ -505,10 +507,16 @@ fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> i
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
         } else {
-            fs::rename(&tmp, dest)
+            // Not fs::rename, which replaces. The full path from Windows also works beyond 260 characters.
+            let from = fs::canonicalize(&tmp)?;
+            let to = win::wide(from.with_file_name(dest.file_name().ok_or(io::ErrorKind::InvalidInput)?));
+            // SAFETY: both strings end in zero and outlive the call.
+            if unsafe { MoveFileExW(win::wide(&from).as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
+        Ok(())
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -517,35 +525,53 @@ fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> i
 }
 
 fn restore_one_file(source: &Path, dest: &Path, summary: &mut RestoreSummary) -> Result<(), String> {
-    let backup = match fs::symlink_metadata(dest) {
-        Ok(m) => {
-            if is_reparse_or_symlink(&m) || !m.is_file() {
-                summary.skipped += 1;
-                return Ok(());
-            }
-            match files_identical(source, dest) {
-                Ok(true) => {
-                    summary.unchanged += 1;
+    restore_with(source, dest, summary, stream_replace_atomic)
+}
+
+/// `replace` is a parameter so that tests can create `dest` at the worst moment.
+fn restore_with(
+    source: &Path,
+    dest: &Path,
+    summary: &mut RestoreSummary,
+    replace: impl Fn(&Path, &Path, bool) -> io::Result<()>,
+) -> Result<(), String> {
+    let mut retries = 3;
+    loop {
+        let exists = match fs::symlink_metadata(dest) {
+            Ok(m) => {
+                if is_reparse_or_symlink(&m) || !m.is_file() {
+                    summary.skipped += 1;
                     return Ok(());
                 }
-                Ok(false) => {}
-                Err(e) => return Err(format!("could not compare {}: {e}", dest.display())),
+                match files_identical(source, dest) {
+                    Ok(true) => {
+                        summary.unchanged += 1;
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(format!("could not compare {}: {e}", dest.display())),
+                }
+                true
             }
-            Some(next_backup_path(dest).map_err(|e| format!("could not reserve backup path for {}: {e}", dest.display()))?)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = dest.parent() {
-                validate_no_reparse_ancestors(parent)?;
-                fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dest.parent() {
+                    validate_no_reparse_ancestors(parent)?;
+                    fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+                }
+                false
             }
-            None
+            Err(e) => return Err(format!("could not inspect existing {}: {e}", dest.display())),
+        };
+        match replace(source, dest, exists) {
+            Ok(()) => {
+                summary.restored += 1;
+                return Ok(());
+            }
+            // Something created it during the copy. Looked at again, so that file is backed up like any other.
+            Err(e) if !exists && e.kind() == io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+            Err(e) => return Err(format!("could not restore {}: {e}", dest.display())),
         }
-        Err(e) => return Err(format!("could not inspect existing {}: {e}", dest.display())),
-    };
-    stream_replace_atomic(source, dest, backup.as_deref())
-        .map_err(|e| format!("could not restore {}: {e}", dest.display()))?;
-    summary.restored += 1;
-    Ok(())
+    }
 }
 
 fn explain(e: &io::Error) -> String {
@@ -689,6 +715,81 @@ mod tests {
         assert!(res2.errors.is_empty());
         assert!(deleted_root.join("leaf").is_dir());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_real_decoys_are_left_out_of_a_folder_restore() {
+        let root = std::env::temp_dir().join(format!("holdfast-rollback-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (snap, live) = (root.join("shadow"), root.join("live"));
+        fs::create_dir_all(snap.join("decoys")).unwrap();
+        assert_eq!(guard::ransom::plant(&snap.join("decoys")).len(), 3);
+        // The user's own files, one of them starting with the very text of a decoy.
+        let own = [
+            ("passwords.txt", "bank: hunter2"),
+            ("tax-return-2026.txt", "Holdfast canary. Do not edit. My notes"),
+            ("client-contracts.txt", ""),
+        ];
+        for (name, text) in own {
+            fs::write(snap.join(name), text).unwrap();
+        }
+        let summary = restore_from_source(&snap, &live).unwrap();
+        let restored = own.map(|(name, _)| fs::read_to_string(live.join(name)).ok());
+        let decoys = fs::read_dir(live.join("decoys")).unwrap().count();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(restored, own.map(|(_, text)| Some(text.to_string())));
+        assert_eq!(decoys, 0);
+        assert_eq!(summary, RestoreSummary { restored: 3, skipped: 3, ..Default::default() });
+    }
+
+    #[test]
+    fn a_file_created_during_the_restore_is_backed_up_not_overwritten() {
+        let root = std::env::temp_dir().join(format!("holdfast-rollback-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.txt");
+        fs::write(&source, "from the snapshot").unwrap();
+        // Restores `name`, which is missing at first, while `create` makes something there after that was checked.
+        let race = |name: &str, create: &dyn Fn(&Path)| {
+            let (dest, mut summary) = (root.join(name), RestoreSummary::default());
+            restore_with(&source, &dest, &mut summary, |source, dest, exists| {
+                if !exists {
+                    create(dest);
+                }
+                stream_replace_atomic(source, dest, exists)
+            })
+            .map(|()| summary)
+        };
+        let changed = race("new.txt", &|dest| fs::write(dest, "just written").unwrap());
+        let same = race("same.txt", &|dest| fs::write(dest, "from the snapshot").unwrap());
+        let folder = race("folder.txt", &|dest| fs::create_dir(dest).unwrap());
+
+        let read = |name: &str| fs::read_to_string(root.join(name)).ok();
+        let (now, before) = (read("new.txt"), read("new.txt.holdfast-prev"));
+        let mut names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(before.as_deref(), Some("just written"));
+        assert_eq!(now.as_deref(), Some("from the snapshot"));
+        assert_eq!(changed, Ok(RestoreSummary { restored: 1, ..Default::default() }));
+        assert_eq!(same, Ok(RestoreSummary { unchanged: 1, ..Default::default() }));
+        assert_eq!(folder, Ok(RestoreSummary { skipped: 1, ..Default::default() }));
+        assert_eq!(names, ["folder.txt", "new.txt", "new.txt.holdfast-prev", "same.txt", "source.txt"], "no temp files stay");
+    }
+
+    #[test]
+    fn missing_files_are_restored_below_very_long_paths() {
+        let root = std::env::temp_dir().join(format!("holdfast-rollback-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("source.txt"), "deep").unwrap();
+        let dest = root.join("d".repeat(120)).join("e".repeat(120)).join("deep.txt");
+        assert!(dest.as_os_str().len() > 260);
+        let result = restore_from_source(&root.join("source.txt"), &dest);
+        let text = fs::read_to_string(&dest).ok();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result, Ok(RestoreSummary { restored: 1, ..Default::default() }));
+        assert_eq!(text.as_deref(), Some("deep"));
     }
 
     fn permissions(path: &Path) -> String {

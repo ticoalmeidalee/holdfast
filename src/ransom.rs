@@ -60,6 +60,11 @@ pub fn is_canary(path: &Path) -> bool {
     CANARIES.iter().any(|(name, _)| path.file_name().is_some_and(|n| n == *name))
 }
 
+/// True when `path` is a decoy exactly as Holdfast wrote it. Any other file with such a name may be the user's own.
+pub fn is_untouched_canary(path: &Path) -> bool {
+    is_canary(path) && is_tampered(path).is_ok_and(|tampered| !tampered)
+}
+
 /// True when a decoy no longer holds what Holdfast wrote, or was renamed away.
 pub fn is_tampered(path: &Path) -> std::io::Result<bool> {
     match std::fs::read(path) {
@@ -121,6 +126,8 @@ mod tests {
         assert!(!planted.contains(&own));
         assert_eq!(std::fs::read(&own).unwrap(), b"the user's own file");
         assert!(!is_tampered(&planted[0]).unwrap());
+        assert!(is_untouched_canary(&planted[0]));
+        assert!(is_canary(&own) && !is_untouched_canary(&own), "the name alone does not make it a decoy");
         std::fs::write(&planted[0], [0x9f; 64]).unwrap();
         assert!(is_tampered(&planted[0]).unwrap());
         assert!(!is_tampered(&planted[1]).unwrap());
