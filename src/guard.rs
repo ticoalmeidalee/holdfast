@@ -247,6 +247,7 @@ fn keep_updated(engine: &Shared) {
     let mut clam_error = String::new();
     let mut use_clam = false;
     loop {
+        let mut reload = false;
         if Instant::now() >= next_prune {
             if let Err(e) = prune_log(&store::data_dir()) {
                 store::log_event("warning", format!("Old activity could not be deleted: {e}"));
@@ -261,6 +262,8 @@ fn keep_updated(engine: &Shared) {
                 clam_error = e;
             }
             use_clam = clam::is_ready();
+            // A list that was only locked keeps its size and date, so the version below never shows that it is back.
+            reload = !current(engine).lists_loaded && engine::lists_readable();
             next_clam = Instant::now() + Duration::from_secs(30);
         }
         if Instant::now() >= next_update && (!current(engine).rules_loaded || update::is_due()) {
@@ -270,7 +273,7 @@ fn keep_updated(engine: &Shared) {
                 Err(e) => store::log_event("warning", format!("Update failed, will retry in an hour: {e}")),
             }
         }
-        if current(engine).version != engine::definitions_version() ^ use_clam as u64 {
+        if reload || current(engine).version != engine::definitions_version() ^ use_clam as u64 {
             let new = Arc::new(Engine::load());
             *engine.write().unwrap() = new;
         }

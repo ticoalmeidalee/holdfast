@@ -55,6 +55,10 @@ impl Progress {
         if !engine.rules_loaded {
             gaps.push("Malware rules missing or invalid. Run holdfast update and scan again.");
         }
+        // Needed besides the verdicts, because files that were clean before are not scanned again.
+        if !engine.lists_loaded {
+            gaps.push("A hash list could not be read. The Activity page shows which one.");
+        }
         if !engine.use_clam && crate::clam::is_installed() {
             gaps.push("The installed ClamAV engine was unavailable.");
         }
@@ -247,6 +251,65 @@ mod tests {
         assert!(!is_recent(&file.metadata().unwrap()));
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_hash_list_makes_the_scan_incomplete_and_a_missing_one_does_not() {
+        use crate::engine::{LIST_UNREADABLE, compile, lists_readable, rules_path};
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_LIST_TEST";
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("holdfast-lists-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "scan::tests::an_unreadable_hash_list_makes_the_scan_incomplete_and_a_missing_one_does_not"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let plain = root.join("plain.txt");
+        std::fs::write(&plain, "ordinary text").unwrap();
+        let pack: String = (0..1000).map(|i| format!("rule Fixture{i} {{ condition: false }}\n")).collect();
+        std::fs::write(rules_path(), compile(&pack).0.serialize().unwrap()).unwrap();
+        // The headline, and why files were not fully checked.
+        let scan = || {
+            let mut engine = Engine::load();
+            // Never asked about plain text. Keeps a stopped ClamAV on this PC out of the result.
+            engine.use_clam = true;
+            let p = Progress::default();
+            run(&engine, std::slice::from_ref(&plain), false, true, &p);
+            let reasons: Vec<_> = p.reasons.lock().unwrap().iter().map(|(_, why)| why.clone()).collect();
+            (p.summary(&engine).headline(), reasons)
+        };
+        let clean = ("No threats found".to_string(), vec![]);
+        let incomplete = ("Scan incomplete".to_string(), vec![LIST_UNREADABLE.to_string()]);
+        // Another program has it open and shares nothing.
+        let hold = |list: &Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(list).unwrap();
+
+        assert_eq!(scan(), clean, "both lists are missing");
+        let bad = store::data_dir().join("bad-hashes.txt");
+        std::fs::write(&bad, store::hex(&Sha256::digest("ordinary text"))).unwrap();
+        let held = hold(&bad);
+        assert_eq!(scan(), incomplete);
+        assert!(!lists_readable());
+        drop(held);
+        assert!(lists_readable());
+        assert_eq!(scan().0, "1 item found", "the scan without the list left no result behind");
+        std::fs::write(&bad, b"\xff\xfe").unwrap();
+        assert_eq!(scan(), incomplete, "damaged");
+        std::fs::remove_file(&bad).unwrap();
+
+        let allowed = store::data_dir().join("allowed.txt");
+        std::fs::write(&allowed, "").unwrap();
+        let held = hold(&allowed);
+        assert_eq!(scan(), incomplete);
+        drop(held);
+        assert_eq!(scan(), clean);
+        let _held = hold(&allowed);
+        assert_eq!(scan().0, "Scan incomplete", "even when the file itself was clean before");
     }
 
     #[test]

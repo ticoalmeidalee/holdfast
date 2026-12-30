@@ -51,6 +51,10 @@ pub struct Finding {
 /// Limits that give the same answer for the same file, so a repeat scan need not spend the time again.
 pub const TOO_BIG: &str = "over 128 MB, only checked against known hashes";
 pub const TOO_COMPLEX: &str = "too large or complex for ClamAV to check fully";
+pub const LIST_UNREADABLE: &str = "a hash list could not be read";
+
+const BAD_LIST: &str = "bad-hashes.txt";
+const ALLOWED_LIST: &str = "allowed.txt";
 
 #[derive(Debug)]
 pub enum Verdict {
@@ -67,6 +71,8 @@ pub struct Engine {
     allowed: HashSet<Hash>,
     pub rule_count: usize,
     pub rules_loaded: bool,
+    /// False when a hash list exists but could not be read. A missing list is just empty.
+    pub lists_loaded: bool,
     pub use_clam: bool,
     /// Changes whenever detection data changes, which invalidates cached results.
     pub version: u64,
@@ -96,7 +102,7 @@ fn stamp(path: &Path) -> (u64, u64) {
 
 pub fn definitions_version() -> u64 {
     let dir = store::data_dir();
-    let files = [rules_path(), crate::web::path(), dir.join("bad-hashes.txt"), dir.join("allowed.txt")];
+    let files = [rules_path(), crate::web::path(), dir.join(BAD_LIST), dir.join(ALLOWED_LIST)];
     let mut h = Sha256::new();
     for p in files.into_iter().chain(clam::database_files()) {
         let (len, time) = stamp(&p);
@@ -104,6 +110,18 @@ pub fn definitions_version() -> u64 {
         h.update(time.to_le_bytes());
     }
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+}
+
+/// Unlike `store::load_hashes`, tells a list that cannot be read from one that does not exist.
+fn read_list(name: &str) -> std::io::Result<HashSet<Hash>> {
+    match std::fs::read_to_string(store::data_dir().join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        text => Ok(store::parse_hashes(&text?)),
+    }
+}
+
+pub fn lists_readable() -> bool {
+    [BAD_LIST, ALLOWED_LIST].iter().all(|name| read_list(name).is_ok())
 }
 
 impl Engine {
@@ -114,13 +132,23 @@ impl Engine {
         let rules_loaded = rules.is_some();
         let rules = rules.unwrap_or_else(|| compile("").0);
         let use_clam = clam::is_ready();
+        let mut lists_loaded = true;
+        let mut list = |name| {
+            read_list(name).unwrap_or_else(|e| {
+                store::log_event("warning", format!("The hash list {name} could not be read and is not in use: {e}"));
+                lists_loaded = false;
+                HashSet::new()
+            })
+        };
+        let (bad, allowed) = (list(BAD_LIST), list(ALLOWED_LIST));
         Self {
             domains: crate::web::load_domains(),
             rule_count: rules.iter().len(),
             rules_loaded,
             rules,
-            bad: store::load_hashes("bad-hashes.txt"),
-            allowed: store::load_hashes("allowed.txt"),
+            lists_loaded,
+            bad,
+            allowed,
             use_clam,
             version: version ^ use_clam as u64,
         }
@@ -133,7 +161,12 @@ impl Engine {
     }
 
     pub fn scan_file(&self, scanner: &mut Scanner, path: &Path) -> Verdict {
-        contain(|| self.try_scan(scanner, path).unwrap_or_else(|e| Verdict::Incomplete(e.to_string())))
+        match contain(|| self.try_scan(scanner, path).unwrap_or_else(|e| Verdict::Incomplete(e.to_string()))) {
+            Verdict::Found(f) => Verdict::Found(f),
+            // Also replaces the reasons that get cached: a lock leaves `version` as it is, so they would outlive it.
+            _ if !self.lists_loaded => Verdict::Incomplete(LIST_UNREADABLE.into()),
+            verdict => verdict,
+        }
     }
 
     fn try_scan(&self, scanner: &mut Scanner, path: &Path) -> std::io::Result<Verdict> {
@@ -344,7 +377,7 @@ mod tests {
         let (rules, rejected) = compile(pack);
         assert_eq!(rejected, 1);
         let bad = HashSet::from([Sha256::digest(b"known bad").into()]);
-        Engine { domains: Default::default(), rule_count: 3, rules_loaded: true, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
+        Engine { domains: Default::default(), rule_count: 3, rules_loaded: true, lists_loaded: true, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
     }
     fn zip_of(name: &str, data: &[u8]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
