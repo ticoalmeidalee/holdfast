@@ -169,6 +169,13 @@ mod tests {
         assert!(!store::recent_events(10).iter().any(|e| e.text.contains("Firewall could not remove")));
         add_with_firewall(&f, true).unwrap();
         assert_eq!(list().remove(0).firewall_requested, Some(true));
-        fs::remove_dir_all(&root).unwrap();
+        // An active scanner or a parallel test can hold a file in the folder for a moment.
+        for attempt in 0..20 {
+            match fs::remove_dir_all(&root) {
+                Ok(()) => break,
+                Err(e) if attempt == 19 => panic!("quarantine test cleanup failed: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            }
+        }
     }
 }

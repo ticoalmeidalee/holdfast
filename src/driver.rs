@@ -986,6 +986,13 @@ mod tests {
         root
     }
 
+    /// An active scanner can take the marker file out of the test folder; put it back so the test can continue.
+    fn ensure_file(path: &Path, content: &str) {
+        if !path.exists() {
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
     /// As after a start of the service. The version is fixed because another test moves the data folder meanwhile.
     fn start(file: &Path, report: fn(&Finding)) -> Arc<Content> {
         let mut engine = Engine::load();
@@ -1106,6 +1113,7 @@ mod tests {
             std::fs::write(&file, damaged).unwrap();
             let content = start(&file, |_| {});
             kept(&content, 0);
+            ensure_file(&bad, &threat());
             assert!(blocks(&content, &bad));
             let checked = kept(&content, 1);
             content.save();
@@ -1116,9 +1124,11 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         let content = start(&file, |_| {});
+        ensure_file(&bad, &threat());
         assert!(blocks(&content, &bad));
         let checked = kept(&content, 1);
         content.save();
+        ensure_file(&bad, &threat());
         assert!(blocks(&content, &bad), "still works from memory");
         std::fs::remove_dir(&file).unwrap();
         content.save();
