@@ -19,7 +19,9 @@ mod vpn;
 mod web;
 mod win;
 
-use engine::{Engine, Level};
+use engine::{Engine, Finding, Level};
+use std::collections::HashSet;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering::Relaxed;
@@ -174,6 +176,19 @@ fn report(result: Result<(), String>) -> ExitCode {
     }
 }
 
+/// Quarantines a file at the user's request, unless they trust it or the list that would tell could not be read.
+fn quarantine_untrusted(f: &Finding, trusted: &io::Result<HashSet<store::Hash>>) -> Result<(), String> {
+    match trusted {
+        Ok(list) if list.contains(&f.sha256) => Err("you trust this file, so it was left in place".into()),
+        Ok(_) => quarantine::add(f).map_err(|e| e.to_string()),
+        Err(e) => {
+            let why = format!("the list of files you trust could not be read: {e}");
+            store::log_event("warning", format!("Threat NOT removed: {} ({}): {why}", f.path.display(), f.threat));
+            Err(why)
+        }
+    }
+}
+
 fn scan_command(kind: &str, args: &[String]) -> ExitCode {
     let (flags, paths): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.starts_with("--"));
     if let Some(bad) = flags.iter().find(|f| !["--quarantine", "--fresh"].contains(&f.as_str())) {
@@ -197,11 +212,13 @@ fn scan_command(kind: &str, args: &[String]) -> ExitCode {
     scan::run(&engine, &targets, kind == "quick", !flags.iter().any(|f| *f == "--fresh"), &p);
     let summary = p.summary(&engine);
     let findings = p.findings.lock().unwrap();
+    let removing = flags.iter().any(|f| *f == "--quarantine") && findings.iter().any(|f| f.level == Level::Malicious);
+    let trusted = removing.then(guard::trusted_files);
     for f in findings.iter() {
         let level = if f.level == Level::Malicious { "THREAT    " } else { "SUSPICIOUS" };
         println!("{level} {}  {}", f.path.display(), f.threat);
-        if f.level == Level::Malicious && flags.iter().any(|f| *f == "--quarantine") {
-            match quarantine::add(f) {
+        if f.level == Level::Malicious && let Some(trusted) = &trusted {
+            match quarantine_untrusted(f, trusted) {
                 Ok(()) => println!("           moved to quarantine"),
                 Err(e) => println!("           NOT removed: {e}"),
             }
@@ -220,4 +237,46 @@ fn scan_command(kind: &str, args: &[String]) -> ExitCode {
         eprintln!("Scan incomplete. {}", summary.gaps.join(" "));
     }
     ExitCode::from(if summary.found > 0 { 1 } else if !summary.gaps.is_empty() { 2 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_with_quarantine_leaves_threats_in_place_without_the_list_of_trusted_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_CLI_TRUST_TEST";
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("hf-cli-trust-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::scan_with_quarantine_leaves_threats_in_place_without_the_list_of_trusted_files"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "harmless").unwrap();
+        let sha256 = <sha2::Sha256 as sha2::Digest>::digest(b"harmless").into();
+        store::add_hashes("bad-hashes.txt", [sha256]).unwrap();
+        store::add_hashes("allowed.txt", [sha256]).unwrap();
+        let list = store::data_dir().join("allowed.txt");
+        let scan = || scan_command("scan", &[path.display().to_string(), "--quarantine".into()]);
+        let logged = || store::recent_events(100).iter().filter(|e| e.text.contains("Threat NOT removed")).count();
+
+        // Another program has it open and shares nothing.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&list).unwrap();
+        let _ = scan();
+        assert!(path.exists(), "a trusted file was moved while the list was locked");
+        assert_eq!((logged(), quarantine::list().len()), (1, 0));
+        drop(held);
+        std::fs::remove_file(&list).unwrap();
+        let _ = scan();
+        assert!(!path.exists(), "a missing list trusts nothing");
+        assert_eq!((logged(), quarantine::list().len()), (1, 1));
+    }
 }

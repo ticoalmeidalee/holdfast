@@ -297,7 +297,7 @@ fn log_listless() {
 
 /// The user's trusted files, read fresh because one may have been restored a moment ago. Waits for a short lock, since a
 /// threat is left alone without the list.
-fn trusted_files() -> std::io::Result<HashSet<store::Hash>> {
+pub fn trusted_files() -> std::io::Result<HashSet<store::Hash>> {
     let began = Instant::now();
     loop {
         match store::read_list("allowed.txt") {

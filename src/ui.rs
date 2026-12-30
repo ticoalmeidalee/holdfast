@@ -2289,10 +2289,11 @@ impl App {
         });
     }
 
-    fn scan_status(&mut self, ui: &mut Ui, scan: &Scan) {
+    fn scan_status(&mut self, ui: &mut Ui, scan: &Arc<Scan>) {
         let p = &scan.progress;
         let result = scan.result.get();
         let done = result.is_some();
+        let busy = self.busy();
         let checked = scan_checked_count(p);
         let findings = p.findings.lock().unwrap().clone();
         ui.separator();
@@ -2334,14 +2335,14 @@ impl App {
             ui.label(RichText::new(line).small().color(SOFT));
         }
         let threats: Vec<Finding> = findings.iter().filter(|f| f.level == Level::Malicious).cloned().collect();
-        if done && !threats.is_empty() && ui.add(primary("Quarantine all threats", ALERT)).clicked() {
+        if done && !threats.is_empty() && ui.add_enabled(!busy, primary("Quarantine all threats", ALERT)).clicked() {
             self.isolate(scan, &threats);
         }
         for f in &findings {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if done && ui.button("Quarantine").clicked() {
+                    if done && ui.add_enabled(!busy, egui::Button::new("Quarantine")).clicked() {
                         self.isolate(scan, std::slice::from_ref(f));
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -2354,23 +2355,23 @@ impl App {
         }
     }
 
-    fn isolate(&mut self, scan: &Scan, chosen: &[Finding]) {
-        let mut failed = Vec::new();
-        for f in chosen {
-            match quarantine::add(f) {
-                Ok(()) => {
-                    store::log_event("blocked", format!("Quarantined {} ({})", f.path.display(), f.threat));
-                    scan.progress.findings.lock().unwrap().retain(|x| x.path != f.path);
+    fn isolate(&mut self, scan: &Arc<Scan>, chosen: &[Finding]) {
+        let (scan, chosen) = (scan.clone(), chosen.to_vec());
+        // In the background, because the list of trusted files can take seconds to become readable.
+        self.start("Moving to quarantine", move |_| {
+            let trusted = crate::guard::trusted_files();
+            let mut failed = Vec::new();
+            for f in &chosen {
+                match crate::quarantine_untrusted(f, &trusted) {
+                    Ok(()) => {
+                        store::log_event("blocked", format!("Quarantined {} ({})", f.path.display(), f.threat));
+                        scan.progress.findings.lock().unwrap().retain(|x| x.path != f.path);
+                    }
+                    Err(e) => failed.push(format!("{}: {e}", f.path.display())),
                 }
-                Err(e) => failed.push(format!("{}: {e}", f.path.display())),
             }
-        }
-        *self.shared.message.lock().unwrap() = Some(if failed.is_empty() {
-            (MessageLevel::Success, format!("{} moved to quarantine", chosen.len()))
-        } else {
-            (MessageLevel::Error, failed.join("\n"))
+            if failed.is_empty() { Ok(format!("{} moved to quarantine", chosen.len())) } else { Err(failed.join("\n")) }
         });
-        self.invalidate_status();
     }
 
     fn quarantine_page(&mut self, ui: &mut Ui) {
@@ -3060,6 +3061,72 @@ mod tests {
         let uninstall = format_uninstall_service_message("The Holdfast service was removed. Files it quarantined were kept.".into());
         assert!(uninstall.contains("holdfast quarantine --service"), "{uninstall}");
         assert!(uninstall.contains("holdfast restore --service"), "{uninstall}");
+    }
+
+    #[test]
+    fn the_quarantine_button_leaves_files_in_place_without_the_list_of_trusted_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHILD: &str = "HOLDFAST_UI_TRUST_TEST";
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("hf-ui-trust-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::tests::the_quarantine_button_leaves_files_in_place_without_the_list_of_trusted_files"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "harmless").unwrap();
+        let sha256 = <sha2::Sha256 as sha2::Digest>::digest(b"harmless").into();
+        let found = Finding { path: path.clone(), threat: "Fixture".into(), level: Level::Malicious, sha256 };
+        let scan = Arc::new(Scan { title: "Scan", progress: Progress::default(), result: OnceLock::new() });
+        scan.progress.findings.lock().unwrap().push(found.clone());
+        let mut app = App::new(Page::Home);
+        // Whether the window stayed free while it worked, and what it said afterwards.
+        let mut click = || {
+            app.isolate(&scan, std::slice::from_ref(&found));
+            let in_background = app.busy();
+            let began = Instant::now();
+            while app.busy() {
+                assert!(began.elapsed() < Duration::from_secs(20), "never finished");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (level, text) = app.shared.message.lock().unwrap().take().unwrap();
+            (in_background, level, text)
+        };
+        let logged = || store::recent_events(100).iter().filter(|e| e.text.contains("Threat NOT removed")).count();
+
+        store::add_hashes("allowed.txt", [sha256]).unwrap();
+        let list = store::data_dir().join("allowed.txt");
+        // Another program has it open and shares nothing.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&list).unwrap();
+        let (in_background, level, text) = click();
+        assert!(path.exists(), "a trusted file was moved while the list was locked");
+        assert!(in_background, "the window froze while waiting for the list");
+        assert!(level == MessageLevel::Error && text.contains("could not be read"), "{text}");
+        assert_eq!((logged(), scan.progress.findings.lock().unwrap().len()), (1, 1));
+        // A short lock is waited for, so the list still counts.
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        let (_, level, text) = click();
+        unlock.join().unwrap();
+        assert!(path.exists() && level == MessageLevel::Error && text.contains("you trust this file"), "{text}");
+        assert_eq!(logged(), 1, "the list could be read");
+        std::fs::write(&list, b"\xff\xfe").unwrap();
+        click();
+        assert!(path.exists(), "damaged");
+        assert_eq!((logged(), quarantine::list().len()), (2, 0));
+
+        std::fs::remove_file(&list).unwrap();
+        let (_, level, text) = click();
+        assert!(!path.exists() && level == MessageLevel::Success, "a missing list trusts nothing: {text}");
+        assert_eq!((quarantine::list().len(), scan.progress.findings.lock().unwrap().len()), (1, 0));
     }
 
     #[test]
