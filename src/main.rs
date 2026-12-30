@@ -36,6 +36,8 @@ const HELP: &str = "Holdfast antivirus
   holdfast add-hashes <file>    import SHA-256 hashes of known malware (text or CSV)
   holdfast quarantine           list quarantined files
   holdfast restore <id>         put a quarantined file back and trust it
+  holdfast quarantine --service     list what the Windows service quarantined (needs admin)
+  holdfast restore --service <id>   put one of those back, or all of them with --all (needs admin)
   holdfast test-file <path>     write a harmless file that Holdfast treats as a threat
   holdfast guard                run background protection until stopped
   holdfast install-service      run protection as a Windows service that only an administrator can stop
@@ -70,6 +72,9 @@ const HELP: &str = "Holdfast antivirus
 
 Scan exit codes: 0 complete with no findings, 1 findings (even if incomplete), 2 incomplete or error";
 
+const SERVICE_QUARANTINE: &str = "The Windows service keeps what it quarantined separately. As administrator, \
+    \"holdfast quarantine --service\" lists it and \"holdfast restore --service <id>\" or \"--all\" puts it back.";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -90,7 +95,12 @@ fn main() -> ExitCode {
             }
             report(result)
         }
-        "install-service" | "uninstall-service" => report(service::command(&args[0], rest).map(|s| println!("{s}"))),
+        "install-service" | "uninstall-service" => report(service::command(&args[0], rest).map(|s| {
+            println!("{s}");
+            if args[0] == "uninstall-service" {
+                println!("{SERVICE_QUARANTINE}");
+            }
+        })),
         "vpn" => report(vpn::command(rest).map(|s| println!("{s}"))),
         "web" => report(web::command(rest).map(|s| println!("{s}"))),
         "amsi" => report(amsi::command(rest).map(|s| println!("{s}"))),
@@ -115,15 +125,28 @@ fn main() -> ExitCode {
             println!("{total} in the list");
             Ok(())
         })()),
+        "quarantine" if rest == ["--service"] => report(quarantine::in_service(&["list"]).map(|s| println!("{s}"))),
         "quarantine" => {
-            for i in quarantine::list() {
+            let items = quarantine::list();
+            for i in &items {
                 println!("{}  {}  {}", i.id, i.threat, i.path.display());
+            }
+            if let Some(unlisted) = quarantine::unlisted(items.len()) {
+                eprintln!("{unlisted}");
+            }
+            if service::is_installed() {
+                eprintln!("{SERVICE_QUARANTINE}");
             }
             ExitCode::SUCCESS
         }
+        "restore" if rest.len() == 2 && rest[0] == "--service" => {
+            report(quarantine::in_service(&["restore", &rest[1]]).map(|s| println!("{s}")))
+        }
+        // Started by the scheduled task of the two commands above only, so it is not in the help.
+        "service-quarantine" => report(quarantine::answer_admin(rest)),
         "restore" if rest.len() == 1 => {
             let item = quarantine::list().into_iter().find(|i| i.id == rest[0]);
-            report(item.ok_or("no such item".to_string()).and_then(|i| quarantine::restore(&i).map_err(|e| e.to_string())))
+            report(item.ok_or(format!("no such item in your quarantine. {SERVICE_QUARANTINE}")).and_then(|i| quarantine::restore(&i).map_err(|e| e.to_string())))
         }
         "test-file" if rest.len() == 1 => {
             let new = std::fs::OpenOptions::new().write(true).create_new(true).open(&rest[0]);

@@ -9,17 +9,25 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::Mutex;
+use std::time::Duration;
 use windows_sys::Win32::Security::Cryptography::*;
-use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, GetFinalPathNameByHandleW, GetLongPathNameW,
+};
+use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
 
 const MAGIC: &[u8] = b"HFQUAR2\n";
 const TAG: usize = 16;
 /// Far more than the details or the protected key ever need, so a damaged length cannot ask for all memory.
 const MAX_PART: usize = 1 << 20;
+/// The scheduled task that reaches the service's quarantine. It has no trigger, so one left by a crash never starts.
+const TASK: &str = "Holdfast quarantine recovery";
 
 type Key = [u8; 32];
 
@@ -157,9 +165,7 @@ fn read_content(r: &mut BufReader<File>, key: Option<Key>) -> io::Result<Vec<u8>
 
 /// Held while a file is converted or removed, so that converting cannot bring back one that was just removed.
 fn lock(dir: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("quarantine.lock"))?;
-    file.lock()?;
-    Ok(file)
+    store::lock(&dir.join("quarantine.lock"))
 }
 
 fn remove(vault: &Path) -> io::Result<()> {
@@ -248,12 +254,81 @@ fn list_in(dir: &Path) -> Vec<Item> {
     items
 }
 
-/// Puts the file back and trusts that exact content from now on.
-pub fn restore(item: &Item) -> io::Result<()> {
-    restore_from(&dir().join(&item.id), item)
+/// What `list` had to leave out, given how many items it found.
+pub fn unlisted(listed: usize) -> Option<String> {
+    unlisted_in(&dir(), listed)
 }
 
-fn restore_from(vault: &Path, item: &Item) -> io::Result<()> {
+fn unlisted_in(dir: &Path, listed: usize) -> Option<String> {
+    let stored = match fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "vault")).count(),
+        Err(e) => return Some(format!("The quarantine folder could not be read: {e}")),
+    };
+    let left = stored.saturating_sub(listed);
+    (left > 0).then(|| format!("{left} more could not be opened and were kept in {}. They are damaged or belong to another account.", dir.display()))
+}
+
+/// Puts the file back and trusts that exact content from now on.
+pub fn restore(item: &Item) -> io::Result<()> {
+    restore_from(&dir().join(&item.id), item, true)
+}
+
+/// The path the open file really has.
+fn final_path(file: &File) -> Option<PathBuf> {
+    let mut buf = vec![0; 32768];
+    // SAFETY: the buffer has the length given, and the handle is open.
+    let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    (1..buf.len()).contains(&len).then(|| std::ffi::OsString::from_wide(&buf[..len]).into())
+}
+
+/// The same path without shortened names such as PROGRA~1. Links stay as they are.
+fn long_path(path: &Path) -> Option<PathBuf> {
+    let mut buf = vec![0; 32768];
+    // SAFETY: the path ends in zero and the buffer has the length given.
+    let len = unsafe { GetLongPathNameW(win::wide(path).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    (1..buf.len()).contains(&len).then(|| std::ffi::OsString::from_wide(&buf[..len]).into())
+}
+
+/// True when the open file is at this path and not at the far side of a link.
+fn is_at(file: &File, path: &Path) -> bool {
+    let plain = |p: PathBuf| p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+    final_path(file).is_some_and(|real| long_path(path).is_some_and(|path| plain(real) == plain(path)))
+}
+
+/// Never overwrites something that has since taken this name. Nobody else can open the file until it is closed.
+fn create(path: &Path, follow_links: bool) -> io::Result<File> {
+    if !follow_links {
+        store::refuse_links(path)?;
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let out = OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .open(path)?;
+    // Asked of the open file, because a link could have been made after the first look.
+    if !follow_links && !is_at(&out, path) {
+        let _ = win::delete_open(&out);
+        return Err(io::Error::other(format!("{} leads to another place", path.display())));
+    }
+    Ok(out)
+}
+
+/// Trusts the content once all of it is on disk, and only then lets anyone open the file. The guard finds it either
+/// locked, which it tries again later, or trusted. A failure removes the file and leaves the trusted list alone.
+fn fill(mut out: File, data: &[u8], trust: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let filled = out.write_all(data).and_then(|_| out.sync_all()).and_then(|_| trust());
+    filled.map_err(|e| match win::delete_open(&out) {
+        Ok(()) => e,
+        Err(left) => io::Error::new(e.kind(), format!("{e}. The unfinished file could not be removed: {left}")),
+    })
+}
+
+/// SYSTEM must not follow links: whoever owns the folder could have it write anywhere.
+fn restore_from(vault: &Path, item: &Item, follow_links: bool) -> io::Result<()> {
     let mut r = BufReader::new(File::open(vault)?);
     let (_, key) = read_details(&mut r)?;
     let data = read_content(&mut r, key)?;
@@ -261,25 +336,135 @@ fn restore_from(vault: &Path, item: &Item) -> io::Result<()> {
     if Hash::from(Sha256::digest(&data)) != item.sha256 {
         return Err(damaged());
     }
-    if let Some(parent) = item.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // create_new: never overwrite something that has since taken this name.
-    let mut out = OpenOptions::new().write(true).create_new(true).open(&item.path)?;
-    // Trusted before the content lands, or the guard would take it straight back.
-    let written = store::add_hashes("allowed.txt", [item.sha256]).and_then(|_| {
-        out.write_all(&data)?;
-        out.sync_all()
-    });
-    drop(out);
-    if let Err(e) = written {
-        let _ = fs::remove_file(&item.path);
-        return Err(e);
-    }
+    fill(create(&item.path, follow_links)?, &data, || store::add_hashes("allowed.txt", [item.sha256]).map(drop))?;
     if item.firewall_requested.unwrap_or(true) {
         crate::firewall::remove(&item.path);
     }
-    remove(vault)
+    remove(vault).map_err(|e| io::Error::new(e.kind(), format!("the file was restored, but its stored copy could not be removed: {e}")))
+}
+
+/// Runs `list`, `restore <id>` or `restore --all` on the quarantine of the Windows service. Windows opens its files only
+/// for SYSTEM, so a scheduled task does the work. It needs neither the service nor its installed .exe, and so also
+/// works after the service was removed.
+pub fn in_service(args: &[&str]) -> Result<String, String> {
+    if !crate::service::is_admin() {
+        return Err("only an administrator can reach what the Windows service quarantined. Run this again in a terminal opened as administrator".into());
+    }
+    // They become part of a command line.
+    if !args.iter().all(|a| a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))) {
+        return Err("no such item".into());
+    }
+    ask_system(args).map_err(|e| format!("the quarantine of the Windows service could not be reached, and nothing in it was deleted: {e}"))?
+}
+
+fn ask_system(args: &[&str]) -> io::Result<Result<String, String>> {
+    let _one_at_a_time = store::lock(&store::data_dir().join("recovery.lock"))?;
+    // SYSTEM must only run what a normal user cannot replace, just like the service.
+    let dir = win::known_folder(&FOLDERID_ProgramFiles)?.join("Holdfast");
+    let [exe, task, answer] = ["recovery.exe", "recovery.xml", "recovery.json"].map(|name| dir.join(name));
+    fs::create_dir_all(&dir)?;
+    let result = (|| {
+        store::write_atomic(&exe, &fs::read(std::env::current_exe()?)?)?;
+        // An answer from an earlier run that was cut off.
+        if let Err(e) = fs::remove_file(&answer)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        let text: Vec<u8> = task_xml(&exe, args).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        store::write_atomic_admin_only(&task, &text)?;
+        schtasks(&["/create", "/f", "/tn", TASK, "/xml", &task.to_string_lossy()])?;
+        schtasks(&["/run", "/tn", TASK])?;
+        for _ in 0..1200 {
+            match fs::read(&answer) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+                text => return Ok(serde_json::from_slice(&text?)?),
+            }
+        }
+        Err(io::Error::other("no answer after two minutes. It may still be working, so list the quarantine again later"))
+    })();
+    let _ = schtasks(&["/delete", "/f", "/tn", TASK]);
+    let _ = fs::remove_file(&task);
+    let _ = fs::remove_file(&answer);
+    // The copy answers a moment before it ends and lets go of its file.
+    for _ in 0..50 {
+        if fs::remove_file(&exe).is_ok() || !exe.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = fs::remove_dir(&dir); // Only when it is empty, so when the service is not installed.
+    result
+}
+
+/// Starts with the mark that tells Windows this is UTF-16.
+fn task_xml(exe: &Path, args: &[&str]) -> String {
+    format!(
+        r#"{}<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals><Principal id="System"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+  </Settings>
+  <Actions Context="System"><Exec><Command>"{}"</Command><Arguments>service-quarantine {}</Arguments></Exec></Actions>
+</Task>"#,
+        '\u{feff}', exe.display(), args.join(" ")
+    )
+}
+
+fn schtasks(args: &[&str]) -> io::Result<()> {
+    let out = win::hidden(win::system32("schtasks.exe")).args(args).output()?;
+    if out.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+}
+
+/// The scheduled task's side: does the work as SYSTEM and leaves the answer next to its .exe.
+pub fn answer_admin(args: &[String]) -> Result<(), String> {
+    let answer = || {
+        let result = work_in(&dir(), args);
+        // The names of everyone's files are in it, and all users can read that folder.
+        store::write_atomic_admin_only(&std::env::current_exe()?.with_extension("json"), &serde_json::to_vec(&result)?)
+    };
+    answer().map_err(|e: io::Error| e.to_string())
+}
+
+fn work_in(dir: &Path, args: &[String]) -> Result<String, String> {
+    let items = list_in(dir);
+    let unlisted = unlisted_in(dir, items.len());
+    let line = |i: &Item| format!("{}  {}  {}", i.id, i.threat, i.path.display());
+    if args == ["list"] {
+        return Ok(items.iter().map(line).chain(unlisted).collect::<Vec<_>>().join("\n"));
+    }
+    let [command, which] = args else { return Err("unknown request".into()) };
+    if command != "restore" {
+        return Err("unknown request".into());
+    }
+    let all = which == "--all";
+    let (mut lines, mut complete) = (Vec::new(), true);
+    for i in items.iter().filter(|i| all || i.id == *which) {
+        match restore_from(&dir.join(&i.id), i, false) {
+            Ok(()) => lines.push(format!("restored  {}", line(i))),
+            Err(e) => {
+                complete = false;
+                lines.push(format!("NOT restored  {}: {e}", line(i)));
+            }
+        }
+    }
+    if lines.is_empty() && !all {
+        lines.push("no such item".into());
+        complete = false;
+    }
+    // Asked for by id, the others do not matter unless that id is one of them.
+    if let Some(unlisted) = unlisted
+        && (all || !complete)
+    {
+        lines.push(unlisted);
+        complete = false;
+    }
+    if lines.is_empty() {
+        lines.push("nothing to restore".into());
+    }
+    if complete { Ok(lines.join("\n")) } else { Err(lines.join("\n")) }
 }
 
 pub fn delete(item: &Item) -> io::Result<()> {
@@ -342,7 +527,7 @@ mod tests {
         assert!(again.iter().all(|i| i.path == target && i.threat == "Old.Threat" && i.time == 5));
         assert_eq!(again.iter().find(|i| i.id == "b.vault").unwrap().firewall_requested, None, "still unknown");
 
-        restore_from(&dir.join("a.vault"), &items[0]).unwrap();
+        restore_from(&dir.join("a.vault"), &items[0], true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), content);
         assert!(!dir.join("a.vault").exists());
         // A conversion that lost the race against a removal must not bring the file back.
@@ -372,7 +557,7 @@ mod tests {
         for bad in [foreign, changed(key_end - 1), changed(key_end + 4 + TAG), changed(key_end + 3), good[..key_end + 20].to_vec(), changed(0)] {
             fs::write(&vault, &bad).unwrap();
             assert!(list_in(&dir).is_empty());
-            assert!(restore_from(&vault, &item).is_err() && !target.exists());
+            assert!(restore_from(&vault, &item, true).is_err() && !target.exists());
             assert_eq!(fs::read(&vault).unwrap(), bad, "kept as it was");
         }
         // Damaged content only shows when it is needed, and must fail its own check, not just the hash.
@@ -382,12 +567,93 @@ mod tests {
         let (_, key) = read_details(&mut r).unwrap();
         assert!(read_content(&mut r, key).is_err());
         drop(r);
-        assert!(restore_from(&vault, &item).is_err() && !target.exists() && vault.exists());
+        assert!(restore_from(&vault, &item, true).is_err() && !target.exists() && vault.exists());
 
         fs::write(&vault, &good).unwrap();
-        restore_from(&vault, &item).unwrap();
+        restore_from(&vault, &item, true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"content");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn content_is_trusted_only_once_it_is_complete() {
+        let root = root().join("trust");
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.bin");
+
+        let trust = |hash| store::add_hashes("allowed.txt", [hash]).map(drop);
+        let (known, new) = (Hash::from(Sha256::digest(b"known")), Hash::from(Sha256::digest(b"new")));
+        trust(known).unwrap();
+        for (hash, content) in [(known, &b"known"[..]), (new, b"new")] {
+            // A handle that may not write stands in for a full or failing disk.
+            fs::write(&target, b"").unwrap();
+            let broken = OpenOptions::new().access_mode(FILE_GENERIC_READ | DELETE).open(&target).unwrap();
+            assert!(fill(broken, content, || trust(hash)).is_err() && !target.exists());
+        }
+        let trusted = store::load_hashes("allowed.txt");
+        assert!(trusted.contains(&known), "earlier trust stays");
+        assert!(!trusted.contains(&new), "a failed write leaves no trust behind");
+
+        let refused = fill(create(&target, true).unwrap(), b"content", || Err(io::Error::other("list")));
+        assert!(refused.is_err() && !target.exists(), "never left behind untrusted");
+
+        let checked = fill(create(&target, true).unwrap(), b"content", || {
+            assert_eq!(target.metadata()?.len(), 7, "all of it is there");
+            assert_eq!(File::open(&target).unwrap_err().raw_os_error(), Some(32), "the guard has to wait");
+            Ok(())
+        });
+        checked.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"content");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_service_side_restores_reports_and_never_follows_links() {
+        let root = root().join("service");
+        let (dir, real, link) = (root.join("quarantine"), root.join("real"), root.join("link"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let made = win::hidden(win::system32("cmd.exe")).args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success());
+        let ask = |args: &[&str]| work_in(&dir, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let store = |name: &str, target: &Path| {
+            let sealed = seal(&sample_item(target, name.as_bytes(), Some(false)), name.into()).unwrap();
+            fs::write(dir.join(name), sealed).unwrap();
+        };
+        let (good, second) = (root.join("gone").join("good.bin"), root.join("second.bin"));
+        store("good.vault", &good);
+        store("second.vault", &second);
+        store("linked.vault", &link.join("evil.bin"));
+        fs::write(dir.join("foreign.vault"), "unreadable").unwrap();
+
+        let list = ask(&["list"]).unwrap();
+        assert!(["good.vault", "second.vault", "linked.vault", "1 more could not be opened"].iter().all(|t| list.contains(t)), "{list}");
+        assert!(ask(&["restore", "good.vault"]).unwrap().starts_with("restored"));
+        assert_eq!(fs::read(&good).unwrap(), b"good.vault");
+        assert!(ask(&["restore", "good.vault"]).unwrap_err().contains("no such item"));
+
+        let rest = ask(&["restore", "--all"]).unwrap_err();
+        assert_eq!(fs::read(&second).unwrap(), b"second.vault", "one failure does not stop the others");
+        assert!(rest.contains("NOT restored  linked.vault") && rest.contains("is a link") && rest.contains("1 more"), "{rest}");
+        assert!(fs::read_dir(&real).unwrap().next().is_none(), "nothing was written through the link");
+        assert!(dir.join("linked.vault").exists() && dir.join("foreign.vault").exists());
+
+        // The second check, for a link made after the first one.
+        fs::write(real.join("a"), "").unwrap();
+        assert!(is_at(&File::open(real.join("a")).unwrap(), &real.join("a")));
+        assert!(!is_at(&File::open(link.join("a")).unwrap(), &link.join("a")));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_recovery_task_runs_as_system_and_never_by_itself() {
+        let xml = task_xml(Path::new(r"C:\Program Files\Holdfast\recovery.exe"), &["restore", "5-ab.vault"]);
+        assert!(xml.starts_with("\u{feff}<?xml") && xml.contains("<UserId>S-1-5-18</UserId>") && !xml.contains("Trigger"));
+        assert!(xml.contains(r#"<Command>"C:\Program Files\Holdfast\recovery.exe"</Command><Arguments>service-quarantine restore 5-ab.vault</Arguments>"#));
+        if !crate::service::is_admin() {
+            assert!(in_service(&["list"]).unwrap_err().contains("administrator"));
+        }
     }
 
     #[test]

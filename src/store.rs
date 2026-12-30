@@ -1,7 +1,7 @@
 //! Where Holdfast keeps its files, and crash-safe ways to write them.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,17 @@ pub fn data_dir() -> PathBuf {
 fn checked_override(dir: &Path) -> io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     // Before creating anything, so that nothing is made on the far side of a link.
-    for part in dir.ancestors() {
+    refuse_links(&dir)?;
+    fs::create_dir_all(&dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    if !is_own(&dir)? {
+        return Err(io::Error::other(format!("{} does not belong to the current user", dir.display())));
+    }
+    Ok(dir)
+}
+
+/// Fails when the path, or any folder above it, is a link. Parts that do not exist yet are fine.
+pub fn refuse_links(path: &Path) -> io::Result<()> {
+    for part in path.ancestors() {
         match fs::symlink_metadata(part) {
             Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
                 return Err(io::Error::other(format!("{} is a link to another place", part.display())));
@@ -45,11 +55,7 @@ fn checked_override(dir: &Path) -> io::Result<PathBuf> {
             _ => {}
         }
     }
-    fs::create_dir_all(&dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
-    if !is_own(&dir)? {
-        return Err(io::Error::other(format!("{} does not belong to the current user", dir.display())));
-    }
-    Ok(dir)
+    Ok(())
 }
 
 /// True when the owner is the current user, or whatever Windows makes the owner of new files from this process:
@@ -198,15 +204,41 @@ pub fn hex(h: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Waits for the lock, which Windows lets go of when the file is closed or the program ends.
+pub fn lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Only a list that does not exist is empty.
+fn read_hashes(path: &Path) -> io::Result<HashSet<Hash>> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+        text => Ok(parse_hashes(&text?)),
+    }
+}
+
+/// For checking files, which goes on without a list that cannot be read. Never write the result back.
 pub fn load_hashes(name: &str) -> HashSet<Hash> {
-    fs::read_to_string(data_dir().join(name)).map(|t| parse_hashes(&t)).unwrap_or_default()
+    read_hashes(&data_dir().join(name)).unwrap_or_else(|e| {
+        log_event("warning", format!("The hash list {name} could not be read and is not in use: {e}"));
+        HashSet::new()
+    })
 }
 
 pub fn add_hashes(name: &str, new: impl IntoIterator<Item = Hash>) -> io::Result<usize> {
-    let mut all = load_hashes(name);
+    add_hashes_to(&data_dir().join(name), new)
+}
+
+fn add_hashes_to(path: &Path, new: impl IntoIterator<Item = Hash>) -> io::Result<usize> {
+    let _lock = lock(&path.with_extension("lock"))?;
+    let mut all = read_hashes(path).map_err(|e| {
+        io::Error::new(e.kind(), format!("{} could not be read, so it was left as it is: {e}", path.display()))
+    })?;
     all.extend(new);
     let text: String = all.iter().map(|h| hex(h) + "\n").collect();
-    write_atomic(&data_dir().join(name), text.as_bytes())?;
+    write_atomic(path, text.as_bytes())?;
     Ok(all.len())
 }
 
@@ -283,6 +315,48 @@ mod tests {
         assert!(unprotect(&sealed[..sealed.len() - 1]).is_err() && unprotect(b"").is_err());
         assert!(unprotect(&for_another_account(sealed)).is_err());
     }
+
+    #[test]
+    fn an_unreadable_hash_list_is_an_error_and_is_kept() {
+        let root = std::env::temp_dir().join(format!("holdfast-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("list.txt");
+        assert_eq!(add_hashes_to(&list, [[1; 32]]).unwrap(), 1, "a missing list starts empty");
+        let good = fs::read(&list).unwrap();
+
+        // Another program has it open and shares nothing.
+        let held = OpenOptions::new().read(true).share_mode(0).open(&list).unwrap();
+        assert!(read_hashes(&list).is_err() && add_hashes_to(&list, [[2; 32]]).is_err());
+        drop(held);
+        assert_eq!(fs::read(&list).unwrap(), good);
+
+        let damaged = [&good[..], b"\xff\xfe"].concat();
+        fs::write(&list, &damaged).unwrap();
+        assert!(read_hashes(&list).is_err() && add_hashes_to(&list, [[2; 32]]).is_err());
+        assert_eq!(fs::read(&list).unwrap(), damaged);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hashes_added_at_the_same_time_are_all_kept() {
+        let root = std::env::temp_dir().join(format!("holdfast-together-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("list.txt");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let list = &list;
+                s.spawn(move || {
+                    for i in 0..5 {
+                        add_hashes_to(list, [[t * 5 + i; 32]]).unwrap();
+                    }
+                });
+            }
+        });
+        let found = read_hashes(&list).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, (0..40).map(|i| [i; 32]).collect());
+    }
+
     #[test]
     fn hashes_are_read_from_csv_and_nothing_else_is() {
         let sha256 = "ab".repeat(32);
