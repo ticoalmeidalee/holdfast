@@ -27,6 +27,49 @@ pub struct Progress {
     pub cancel: AtomicBool,
 }
 
+/// Keep the original finding count even after the UI moves items to quarantine.
+pub struct Summary {
+    pub found: usize,
+    pub gaps: Vec<&'static str>,
+}
+
+impl Summary {
+    pub fn headline(&self) -> String {
+        let found = match self.found {
+            0 if self.gaps.is_empty() => return "No threats found".into(),
+            0 => return "Scan incomplete".into(),
+            1 => "1 item found".into(),
+            n => format!("{n} items found"),
+        };
+        if self.gaps.is_empty() { found } else { format!("{found} (scan incomplete)") }
+    }
+}
+
+impl Progress {
+    pub fn summary(&self, engine: &Engine) -> Summary {
+        let mut gaps = Vec::new();
+        if self.cancel.load(Relaxed) {
+            gaps.push("Stopped early.");
+        }
+        if !engine.rules_loaded {
+            gaps.push("Malware rules missing or invalid. Run holdfast update and scan again.");
+        }
+        if !engine.use_clam && crate::clam::is_installed() {
+            gaps.push("The installed ClamAV engine was unavailable.");
+        }
+        if self.incomplete.load(Relaxed) > 0 {
+            gaps.push("Some items could not be fully checked.");
+        }
+        if self.cloud_only.load(Relaxed) > 0 {
+            gaps.push("Online-only files were skipped. Download them to scan their contents.");
+        }
+        if self.scanned.load(Relaxed) == 0 && self.cached.load(Relaxed) == 0 && gaps.is_empty() {
+            gaps.push("No files were checked.");
+        }
+        Summary { found: self.findings.lock().unwrap().len(), gaps }
+    }
+}
+
 pub fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
     let mut h = Sha256::new();
     h.update(path.as_os_str().as_encoded_bytes());
@@ -98,7 +141,7 @@ fn is_recent(meta: &Metadata) -> bool {
 
 pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p: &Progress) {
     let depth = if quick { QUICK_DEPTH } else { usize::MAX };
-    let known = load_cache(engine.version);
+    let known = if engine.rules_loaded { load_cache(engine.version) } else { Cache::new() };
     let fresh = Mutex::new(Vec::new());
     let own = store::data_dir();
     let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
@@ -157,6 +200,10 @@ pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p
             },
         )
     });
+    // A fallback scan must never seed clean results for a later successful rules load.
+    if !engine.rules_loaded {
+        return;
+    }
     let mut all = known;
     all.extend(fresh.into_inner().unwrap());
     if let Ok(json) = serde_json::to_vec(&(engine.version, all)) {

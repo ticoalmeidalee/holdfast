@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use yara_x::{Compiler, MetaValue, Rules, Scanner};
 
+/// Use the same minimum for loading a pack as for accepting an update.
+pub const MIN_RULES: usize = 1000;
 /// Bigger files are only checked against the hash list.
 const MAX_FILE: u64 = 128 << 20;
 /// Zip-bomb limits for one archive, nested archives included.
@@ -67,6 +69,7 @@ pub struct Engine {
     bad: HashSet<Hash>,
     allowed: HashSet<Hash>,
     pub rule_count: usize,
+    pub rules_loaded: bool,
     pub use_clam: bool,
     /// Changes whenever detection data changes, which invalidates cached results.
     pub version: u64,
@@ -109,12 +112,15 @@ pub fn definitions_version() -> u64 {
 impl Engine {
     pub fn load() -> Self {
         let version = definitions_version();
-        let rules = std::fs::read(rules_path()).ok().and_then(|b| Rules::deserialize(b).ok());
+        let rules = std::fs::read(rules_path()).ok().and_then(|b| Rules::deserialize(b).ok())
+            .filter(|r| r.iter().len() >= MIN_RULES);
+        let rules_loaded = rules.is_some();
         let rules = rules.unwrap_or_else(|| compile("").0);
         let use_clam = clam::is_ready();
         Self {
             domains: crate::web::Domains::load(),
             rule_count: rules.iter().len(),
+            rules_loaded,
             rules,
             bad: store::load_hashes("bad-hashes.txt"),
             allowed: store::load_hashes("allowed.txt"),
@@ -330,7 +336,7 @@ mod tests {
         let (rules, rejected) = compile(pack);
         assert_eq!(rejected, 1);
         let bad = HashSet::from([Sha256::digest(b"known bad").into()]);
-        Engine { domains: Default::default(), rule_count: 3, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
+        Engine { domains: Default::default(), rule_count: 3, rules_loaded: true, rules, bad, allowed: HashSet::new(), use_clam: false, version: 0 }
     }
     fn zip_of(name: &str, data: &[u8]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));

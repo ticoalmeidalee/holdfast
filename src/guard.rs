@@ -142,7 +142,11 @@ pub fn run_as(service: bool) -> Result<(), String> {
     if watched.is_empty() {
         return Err("no folder could be watched".into());
     }
-    store::log_event("info", "Protection is on");
+    if current(&engine).rules_loaded {
+        store::log_event("info", "Protection is on");
+    } else {
+        store::log_event("warning", "Guard started without usable malware rules. Trying to download them.");
+    }
 
     let shared = engine.clone();
     std::thread::spawn(move || watch_processes(&shared, service));
@@ -192,7 +196,7 @@ fn keep_updated(engine: &Shared) {
             use_clam = clam::is_ready();
             next_clam = Instant::now() + Duration::from_secs(30);
         }
-        if update::is_due() && Instant::now() >= next_update {
+        if Instant::now() >= next_update && (!current(engine).rules_loaded || update::is_due()) {
             next_update = Instant::now() + Duration::from_secs(3600);
             match update::run() {
                 Ok(s) => store::log_event("info", s),
@@ -233,8 +237,9 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
     {
         store::log_event("warning", format!("Could not stop {path}"));
     }
-    let result = quarantine::add(&f);
-    if running || (result.is_ok() && f.path.extension().is_some_and(|e| ["exe", "com", "scr"].iter().any(|s| e.eq_ignore_ascii_case(s)))) {
+    let request_block = running || f.path.extension().is_some_and(|e| ["exe", "com", "scr"].iter().any(|s| e.eq_ignore_ascii_case(s)));
+    let result = quarantine::add_with_firewall(&f, request_block);
+    if running || (result.is_ok() && request_block) {
         crate::firewall::block(&f.path);
     }
     match result {

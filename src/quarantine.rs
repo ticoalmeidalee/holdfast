@@ -16,6 +16,8 @@ pub struct Item {
     pub threat: String,
     pub sha256: Hash,
     pub time: u64,
+    // Older vault entries did not record this. Preserve their cleanup on restore.
+    firewall_requested: Option<bool>,
     #[serde(skip)]
     pub id: String,
 }
@@ -32,6 +34,10 @@ fn scramble(data: &mut [u8]) {
 }
 
 pub fn add(f: &Finding) -> io::Result<()> {
+    add_with_firewall(f, false)
+}
+
+pub fn add_with_firewall(f: &Finding, firewall_requested: bool) -> io::Result<()> {
     // Readers and deletion are allowed but writers are not, so what is stored is exactly what is removed.
     const SHARE_READ_DELETE: u32 = 1 | 4;
     let mut held = OpenOptions::new()
@@ -44,7 +50,10 @@ pub fn add(f: &Finding) -> io::Result<()> {
         return Err(io::Error::other("the file changed after it was scanned, scan it again"));
     }
     let time = store::now();
-    let item = Item { path: f.path.clone(), threat: f.threat.clone(), sha256: f.sha256, time, id: String::new() };
+    let item = Item {
+        path: f.path.clone(), threat: f.threat.clone(), sha256: f.sha256, time,
+        firewall_requested: Some(firewall_requested), id: String::new(),
+    };
     scramble(&mut data);
     let mut vault = serde_json::to_vec(&item)?;
     vault.push(b'\n');
@@ -105,7 +114,9 @@ pub fn restore(item: &Item) -> io::Result<()> {
         let _ = fs::remove_file(&item.path);
         return Err(e);
     }
-    crate::firewall::remove(&item.path);
+    if item.firewall_requested.unwrap_or(true) {
+        crate::firewall::remove(&item.path);
+    }
     fs::remove_file(vault)
 }
 
@@ -140,6 +151,10 @@ mod tests {
         add(&f).unwrap();
         assert!(!path.exists());
         let item = list().remove(0);
+        assert_eq!(item.firewall_requested, Some(false));
+        let mut legacy = serde_json::to_value(&item).unwrap();
+        legacy.as_object_mut().unwrap().remove("firewall_requested");
+        assert_eq!(serde_json::from_value::<Item>(legacy).unwrap().firewall_requested, None);
         let raw = fs::read(dir().join(&item.id)).unwrap();
         assert!(!raw.windows(8).any(|w| w == b"line one"));
 
@@ -151,6 +166,9 @@ mod tests {
         restore(&item).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"line one\nline two");
         assert!(list().is_empty() && store::load_hashes("allowed.txt").contains(&sha256));
+        assert!(!store::recent_events(10).iter().any(|e| e.text.contains("Firewall could not remove")));
+        add_with_firewall(&f, true).unwrap();
+        assert_eq!(list().remove(0).firewall_requested, Some(true));
         fs::remove_dir_all(&root).unwrap();
     }
 }

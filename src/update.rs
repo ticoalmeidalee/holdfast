@@ -63,7 +63,7 @@ fn update_rules(bytes: Vec<u8>) -> Result<String, String> {
     entry.take(100 << 20).read_to_string(&mut source).map_err(|e| e.to_string())?;
     let (rules, rejected) = engine::compile(&source);
     let count = rules.iter().len();
-    if count < 1000 {
+    if count < engine::MIN_RULES {
         return Err(format!("the download held only {count} usable rules, so the current set was kept"));
     }
     let bytes = rules.serialize().map_err(|e| e.to_string())?;

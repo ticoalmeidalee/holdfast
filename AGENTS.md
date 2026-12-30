@@ -1,11 +1,13 @@
 # Holdfast
 
 ## Current State
-Holdfast is a two-crate Rust workspace (`holdfast.exe` + `holdfast_amsi.dll`) plus a WDK-verified Stage 3 kernel minifilter scaffold (`driver/`). All user-mode phases of PLAN.md are built, audited by GPT-6.3-astra, hardened, and wired into a 7-tab desktop UI (Home, Shields, VPN, Vault, Optimize, Quarantine, filtered Activity):
+The scanner and per-user guard work in isolated Windows 10 tests. Stage 2 is built, with elevated integration and recovery checks open in PLAN.md. Keep the primary antivirus active.
+- The CLI, desktop results and Activity use one scan summary. Findings take priority (exit 1), incomplete scans without findings return 2. A valid malware rule pack is required for a clean result. Built-in marker checks still work without one.
+- The isolated debug guard caught a harmless marker, preserved an ordinary file and accepted the restored marker. A marker alone does not demonstrate detection quality.
 - Detection & guard: YARA-X, optional ClamAV, hash lists, process/script monitor, ransomware canaries + shadow-copy wipe blocking.
 - Hardened shields: Volume Shadow Copy rollback (`src/rollback.rs`, reparse-safe ancestor checks, junction pruning, 64 KB streaming, versioned backups), system-wide local DNS Web Shield (`src/web.rs`, `127.0.0.53:53`, backup persisted before mutation, RFC 5452 validation, Quad9 fallback), AMSI COM provider (`amsi/` -> `holdfast_amsi.dll` + `src/amsi.rs`, chunked `IAmsiStream::Read`, PE64 validation), Windows Firewall management (`src/firewall.rs`), WireGuard VPN (`src/vpn.rs`), SYSTEM service (`src/service.rs`).
 - Phase 4 suite: offline CNG AES-256-GCM Password Vault (`src/vault.rs`) and safe reversible Startup & Junk Optimizer (`src/optimize.rs`).
-- Stage 3 scaffold: `driver/holdfast_minifilt.c`, `protocol.h`, `holdfast_minifilt.inf`, `driver/README.md` (compiled & linked against WDK 10.0.26100.6584, passed `InfVerif /w`) + Rust `fltlib.dll` port client loop (`src/driver.rs`, wired into `src/service.rs`, compile-time 2,080B / 24B FltMgr framing checks).
+- Stage 3 targets Windows 11 24H2+ x64. The service client is wired and pipe-tested. Its current policy checks previously quarantined paths only. A loaded driver and pre-execution scanning of unseen content remain unverified.
 No license file yet: the owner has to choose one before publishing. Local-only repo at `C:\Users\ticoa\Desktop\work\holdfast`, nothing pushed.
 
 ## Known gaps (deferred or externally gated)

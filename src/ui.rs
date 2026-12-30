@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText,
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PAPER: Color32 = Color32::from_rgb(244, 241, 234);
@@ -40,7 +40,7 @@ enum ActivityFilter {
 struct Scan {
     title: &'static str,
     progress: Progress,
-    done: AtomicBool,
+    result: OnceLock<scan::Summary>,
 }
 
 struct ZeroString(String);
@@ -313,7 +313,7 @@ impl App {
     }
 
     fn start_scan(&mut self, title: &'static str, targets: Vec<PathBuf>, quick: bool, use_cache: bool) {
-        let scan = Arc::new(Scan { title, progress: Progress::default(), done: AtomicBool::new(false) });
+        let scan = Arc::new(Scan { title, progress: Progress::default(), result: OnceLock::new() });
         self.scan = Some(scan.clone());
         self.start("Loading detection engines", move |shared| {
             win::lower_priority();
@@ -321,9 +321,14 @@ impl App {
             let engine = Engine::load();
             *shared.task.lock().unwrap() = Some(title.into());
             scan::run(&engine, &targets, quick, use_cache, &scan.progress);
-            scan.done.store(true, Ordering::Relaxed);
-            let found = scan.progress.findings.lock().unwrap().len();
-            store::log_event("info", format!("{title} finished: {found} found"));
+            let summary = scan.result.get_or_init(|| scan.progress.summary(&engine));
+            let kind = if summary.gaps.is_empty() && summary.found == 0 { "info" } else { "warning" };
+            let mut text = format!("{title}: {}", summary.headline());
+            for gap in &summary.gaps {
+                text.push(' ');
+                text.push_str(gap);
+            }
+            store::log_event(kind, text);
             clam.map(|_| String::new()).map_err(|e| format!("Scanned without ClamAV: {e}"))
         });
     }
@@ -388,8 +393,8 @@ impl App {
         let any_guard = self.protected || self.service_running;
         card(ui, |ui| {
             let (color, title, text) = match (self.service_running, self.protected, self.rules) {
-                (true, _, true) => (SAFE, "Full service protection is on", "SYSTEM guard is watching files, processes, scripts and ransomware canaries."),
-                (false, true, true) => (SAFE, "Protection is on", "New files and programs are checked as they appear. Install the service in Shields for tamper resistance."),
+                (true, _, _) => (INK, "Windows service is running", "The service uses its own detection rules and quarantine. This window shows your account’s rules and scans."),
+                (false, true, true) => (INK, "Background guard is running", "Run a scan to check that your detection rules load correctly."),
                 (_, _, false) if any_guard => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
                 _ => (ALERT, "Protection is off", "Holdfast only checks files when you run a scan."),
             };
@@ -1145,19 +1150,28 @@ impl App {
 
     fn scan_status(&mut self, ui: &mut Ui, scan: &Scan) {
         let p = &scan.progress;
-        let done = scan.done.load(Ordering::Relaxed);
+        let result = scan.result.get();
+        let done = result.is_some();
         let checked = p.scanned.load(Ordering::Relaxed) + p.cached.load(Ordering::Relaxed);
         let findings = p.findings.lock().unwrap().clone();
         ui.separator();
-        if done {
-            let stopped = p.cancel.load(Ordering::Relaxed);
-            let (text, color) = match (findings.len(), stopped) {
-                (0, false) => ("No threats found".to_string(), SAFE),
-                (0, true) => ("Stopped early, nothing found so far".into(), WARN),
-                (1, _) => ("1 item found".into(), ALERT),
-                (n, _) => (format!("{n} items found"), ALERT),
-            };
-            ui.label(RichText::new(format!("{}: {text}", scan.title)).strong().color(color));
+        if let Some(summary) = result {
+            let color = if !findings.is_empty() { ALERT } else if summary.gaps.is_empty() { SAFE } else { WARN };
+            ui.label(RichText::new(format!("{}: {}", scan.title, summary.headline())).strong().color(color));
+            if summary.found > findings.len() {
+                ui.label(format!("{} moved to quarantine", summary.found - findings.len()));
+            }
+            for gap in &summary.gaps {
+                ui.label(RichText::new(*gap).color(WARN));
+            }
+            let reasons = p.reasons.lock().unwrap();
+            for (path, why) in reasons.iter().take(3) {
+                let detail = format!("{}: {why}", path.display());
+                ui.add(egui::Label::new(RichText::new(&detail).small()).truncate()).on_hover_text(detail);
+            }
+            if reasons.len() > 3 {
+                ui.label(format!("{} more unchecked items", reasons.len() - 3));
+            }
         } else {
             ui.horizontal(|ui| {
                 ui.spinner();

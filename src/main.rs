@@ -68,7 +68,7 @@ const HELP: &str = "Holdfast antivirus
   holdfast optimize startup     list programs that start at sign-in
   holdfast optimize startup disable <name>  stop one of yours from starting (undo with enable)
 
-Exit codes: 0 clean, 1 threats found, 2 error";
+Scan exit codes: 0 complete with no findings, 1 findings (even if incomplete), 2 incomplete or error";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -172,6 +172,7 @@ fn scan_command(kind: &str, args: &[String]) -> ExitCode {
     let p = scan::Progress::default();
     let began = std::time::Instant::now();
     scan::run(&engine, &targets, kind == "quick", !flags.iter().any(|f| *f == "--fresh"), &p);
+    let summary = p.summary(&engine);
     let findings = p.findings.lock().unwrap();
     for f in findings.iter() {
         let level = if f.level == Level::Malicious { "THREAT    " } else { "SUSPICIOUS" };
@@ -192,5 +193,8 @@ fn scan_command(kind: &str, args: &[String]) -> ExitCode {
         p.scanned.load(Relaxed), p.cached.load(Relaxed), p.incomplete.load(Relaxed), p.cloud_only.load(Relaxed),
         findings.len(), began.elapsed().as_secs_f32()
     );
-    ExitCode::from(!findings.is_empty() as u8)
+    if !summary.gaps.is_empty() {
+        eprintln!("Scan incomplete. {}", summary.gaps.join(" "));
+    }
+    ExitCode::from(if summary.found > 0 { 1 } else if !summary.gaps.is_empty() { 2 } else { 0 })
 }
