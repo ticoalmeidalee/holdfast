@@ -1,0 +1,12 @@
+[package]
+name = "holdfast_amsi"
+version = "0.1.0"
+edition = "2024"
+description = "Holdfast Windows AMSI in-memory script protection provider"
+
+[lib]
+name = "holdfast_amsi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"] }

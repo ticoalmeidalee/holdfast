@@ -37,6 +37,35 @@ const NO_ANSWER: u32 = OWN | WAIT_TIMEOUT;
 const ANSWER_UNKNOWN: u32 = OWN | ERROR_READ_FAULT;
 const NOT_CONFIRMED: u32 = OWN | ERROR_SERVICE_NOT_ACTIVE;
 
+/// Snapshot of VPN state for the desktop UI.
+#[derive(Clone, Debug, Default)]
+pub struct VpnView {
+    pub client_installed: bool,
+    pub imported: bool,
+    pub running: bool,
+    pub summary: String,
+}
+
+pub fn view() -> VpnView {
+    let client_installed = client_dir().and_then(|d| find_client(&d)).is_ok();
+    let imported = config_path().is_ok_and(|p| is_imported(&p));
+    let running = tunnel_state().ok().flatten() == Some(SERVICE_RUNNING);
+    let summary = status().unwrap_or_else(|e| format!("VPN status unavailable: {e}"));
+    VpnView { client_installed, imported, running, summary }
+}
+
+pub fn import_file(path: &Path) -> Result<String, String> {
+    command(&["import".into(), path.to_string_lossy().into_owned()])
+}
+
+pub fn connect_now() -> Result<String, String> {
+    command(&["connect".into()])
+}
+
+pub fn disconnect_now() -> Result<String, String> {
+    command(&["disconnect".into()])
+}
+
 /// Returns what to tell the user. Asks for administrator rights when a change needs them.
 pub fn command(args: &[String]) -> Result<String, String> {
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();

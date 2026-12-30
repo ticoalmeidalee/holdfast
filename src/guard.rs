@@ -148,7 +148,24 @@ pub fn run_as(service: bool) -> Result<(), String> {
     std::thread::spawn(move || watch_processes(&shared, service));
     let shared = engine.clone();
     std::thread::spawn(move || keep_updated(&shared));
+    let dns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns_flag = dns_stop.clone();
+    let shared = engine.clone();
+    std::thread::spawn(move || {
+        crate::web::run_dns_loop(
+            crate::web::LISTEN_ADDR,
+            &dns_flag,
+            || crate::web::is_enabled() && !defer_to_service(service, crate::service::running),
+            || current(&shared),
+            |qname, matched| {
+                let text = format!("Web Shield blocked {qname} (matched {matched})");
+                store::log_event("blocked", &text);
+                notify_user("Malicious site blocked", &format!("Blocked {qname}"));
+            },
+        );
+    });
     watch_files(&engine, &rx, &watched, service);
+    dns_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     clam::stop();
     store::log_event("info", "Protection is off");
     Ok(())
@@ -478,6 +495,21 @@ fn check_once(engine: &Engine, path: &Path, memory: &Memory) -> Option<Verdict> 
 /// Looks at what a script host was told to run. The script has already started by now, so this limits the damage.
 fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: &Memory) {
     let Some(program) = process.path() else { return };
+    if may_stop(&program)
+        && let Some(why) = script::ransomware_command(&program, command)
+    {
+        let excerpt: String = script::redact(command).chars().take(300).collect();
+        if process.kill() {
+            let text = format!("Blocked ransomware rollback wipe: {why}. Command: {excerpt}");
+            store::log_event("blocked", &text);
+            notify_user("Ransomware wipe blocked", &format!("{why}. Holdfast stopped the process."));
+        } else {
+            let text = format!("Possible ransomware rollback wipe (could not stop): {why}. Command: {excerpt}");
+            store::log_event("warning", &text);
+            notify_user("Shadow copy wipe detected", &format!("{why}. Disconnect from the network and check your PC."));
+        }
+        return;
+    }
     let host = script::host(&program);
     if may_stop(&program) {
         let decoded = match host {

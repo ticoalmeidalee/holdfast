@@ -1,57 +1,55 @@
 # Holdfast plan
 
-Goal: an open source antivirus for Windows, shipped as one .exe, that can eventually replace Bitdefender.
+Goal: an open source antivirus suite for Windows (`holdfast.exe` + `holdfast_amsi.dll`, plus Stage 3 `driver/` WDK minifilter scaffold) that can eventually replace Bitdefender.
 Holdfast is an original program. It contains no Bitdefender code, signatures or branding.
 
 ## What a commercial suite does, and where Holdfast stands
 
-| Protection | MVP | How |
+| Protection | Status | How |
 |---|---|---|
-| Known malware | Yes | YARA Forge rules, optional ClamAV signatures, optional hash lists |
-| Quick, full and folder scans | Yes | Parallel, remembers unchanged clean files |
-| Zip archives | Yes | Nested, with zip-bomb limits. ClamAV opens more formats |
+| Known malware | Done | YARA Forge rules, optional ClamAV signatures, optional hash lists |
+| Quick, full and folder scans | Done | Parallel, remembers unchanged clean files |
+| Zip archives | Done | Nested, with zip-bomb limits. ClamAV opens more formats |
 | New file protection | After the write | Watches user-writable folders |
 | Program protection | After the start | Checks each new process within about a quarter second, then stops it |
-| Quarantine and undo | Yes | Restoring a file also trusts that exact content |
-| Daily updates | Yes | Rules and ClamAV, kept only if they load |
-| Block before a file opens or runs | No | Needs a signed kernel driver |
-| Behavior and ransomware rollback | No | Stage 2 and 3 |
-| Script and in-memory attacks | Partly, after the start | Checks script hosts' command lines and the scripts they name. Code hidden inside a running script needs AMSI (stage 2) |
-| Web, phishing and email filtering | Partial | URL warnings only. No traffic interception or mail integration |
-| Protection from being killed | No | Needs Microsoft's anti-malware vendor program |
+| Quarantine and undo | Done | Restoring a file also trusts that exact content |
+| Daily updates | Done | YARA rules, ShadowWhisperer Malware + Scam domain lists, and ClamAV, kept only if valid |
+| Script and in-memory attacks | Done (command line + AMSI) | Watches script hosts' command lines and ships an AMSI COM provider (`holdfast_amsi.dll`) for PowerShell, WSH, VBA and .NET |
+| Web and phishing blocking | Done (DNS Web Shield) | Local RFC 1035/5452 DNS filter (`127.0.0.53:53`) with Quad9 (`9.9.9.9`) fallback + command-line URL warnings |
+| Ransomware protection and rollback | Done (canaries + wipe guard + VSS rollback) | Decoy files, blocks `vssadmin`/`wbadmin`/`wmic`/`bcdedit`/PowerShell shadow-copy wipes, creates/restores Windows Volume Shadow Copy snapshots |
+| Firewall | Done | Inbound and outbound Windows Firewall blocks for flagged programs, with UI/CLI inspection and unblock |
+| VPN | Done | WireGuard tunnel control (import, connect, disconnect, status) in both CLI and desktop UI |
+| Password manager | Done | Offline Windows CNG AES-256-GCM vault (`PBKDF2-SHA256`, 600k rounds) in CLI and desktop UI |
+| System & startup optimizer | Done | Safe 24h+ temp/crash-dump cleanup (reparse-safe) and reversible user startup manager in CLI and desktop UI |
+| Block before a file opens or runs | Scaffold compiled; externally gated | WDK x64 minifilter (`driver/`) compiles and passes `InfVerif /w`; Rust ABI bridge in `src/driver.rs`; production load needs EV cert + Microsoft WHQL signing + altitude assignment |
+| Protection from admin-level kill | Externally gated (Stage 3) | Windows service blocks non-admin malware; admin-level PPL + ELAM require Microsoft Virus Initiative (MVI) membership |
 
 ## Stages
 
-1. **MVP (this version).** Second-opinion scanner and background guard. Use it beside a main antivirus.
-2. **Stronger without a driver.** Ransomware bait files, watching script hosts' command lines, an AMSI provider,
-   a Windows service so malware running as the user cannot simply stop it, signed releases.
-3. **Real replacement.** A minifilter driver that blocks before open and run, plus an early-launch driver.
-   This needs a company identity, an EV certificate, Microsoft driver signing and membership of the
-   Microsoft Virus Initiative. Then independent testing (AV-TEST or AV-Comparatives) to prove the quality.
+1. **MVP (done).** Second-opinion scanner, background guard, quarantine, daily updates, desktop UI and CLI.
+2. **Full user-mode suite (done in code, needs live elevated testing).** Ransomware canaries, shadow-copy wipe blocking, Volume Shadow Copy rollback, script host monitoring, AMSI in-memory COM provider (`holdfast_amsi.dll`), system-wide DNS Web Shield (`127.0.0.53`), Windows Firewall management, tamper-resistant SYSTEM service, WireGuard VPN, offline AES-256-GCM Password Vault, reversible Startup & Junk Optimizer, and unified 7-tab desktop UI.
+3. **Standalone commercial-grade replacement (scaffold built, signing externally gated).**
+   - WDK x64 filesystem minifilter (`driver/holdfast_minifilt.c`, `protocol.h`, `holdfast_minifilt.inf`, `driver/README.md`) + Rust wire-protocol bridge (`src/driver.rs`). Still needs a connected FltMgr service loop, Microsoft-assigned altitude, EV code-signing certificate, and Partner Center WHQL certification.
+   - Separate ELAM boot driver + Protected Process Light (PPL) via Microsoft Virus Initiative (MVI) membership.
+   - Code-signed releases (for SmartScreen and strict `AMSI\FeatureBits=2` enforcement) and independent testing (AV-TEST or AV-Comparatives).
 
 ## Bitdefender feature clone
-
-Goal: match the protection in Bitdefender's top plan, with original code and no Bitdefender
-assets. Feature set below is from Bitdefender's current Total Security / Premium offering; re-check
-the live product page before claiming parity.
 
 | Bitdefender feature | Holdfast | Phase |
 |---|---|---|
 | Real-time AV, on-demand scans, quarantine | Done | MVP |
-| Ransomware protection | Done: canary files + rapid-encryption stop | 1 |
-| Script and fileless blocking | Done: command-line scan of script hosts | 1 |
-| Cannot be turned off by malware | Done: Windows service | 1 |
-| Web and phishing blocking | Domain blocklist | 2 |
-| Firewall | Windows Firewall rules | 2 |
-| Block before a file runs | Kernel minifilter | 3 (needs MS signing) |
-| Ransomware rollback | Shadow-copy restore | 3 |
-| VPN | Done: WireGuard, drives the official client | 4 |
-| Password manager, optimizer | Separate modules, not built | 4 |
-
-Phase 1 is built and committed: ransomware canaries, script/fileless detection, and the self-protection service.
-Phase 2 adds warnings from the ShadowWhisperer Malware domain list and inbound and outbound Windows Firewall rules. A WireGuard VPN (import, connect, disconnect, status) is added on top, driving the official WireGuard for Windows client. AMSI is optional and needs more work.
+| Ransomware protection | Done: canary files + shadow-copy wipe blocking | 1 / 3 |
+| Script and fileless blocking | Done: command-line scan + AMSI COM provider (`holdfast_amsi.dll`) | 1 / 2 |
+| Cannot be turned off by non-admin malware | Done: Windows service (`SYSTEM`) | 1 |
+| Web and phishing blocking | Done: system-wide local DNS Web Shield + Malware/Scam blocklists | 2 |
+| Firewall | Done: Windows Firewall rules + UI/CLI list/unblock/clear | 2 |
+| Ransomware rollback | Done: Volume Shadow Copy snapshot + safe versioned restore | 3 |
+| VPN | Done: WireGuard in CLI + desktop UI | 4 |
+| Password manager | Done: offline CNG AES-256-GCM vault in CLI + desktop UI | 4 |
+| System / startup optimizer | Done: safe 24h+ temp cleanup + reversible startup manager in CLI + UI | 4 |
+| Block before a file runs | WDK minifilter scaffold compiled (`driver/`); needs EV cert + WHQL + connected service client | 3 |
 
 ## When it is fair to remove Bitdefender
 
-Removing it now is reasonable only if Microsoft Defender takes over as the main antivirus, with Holdfast beside it.
-Holdfast alone should wait until stage 3 is done and independently tested.
+Removing Bitdefender now is reasonable **with Microsoft Defender taking over as the kernel-level primary antivirus** and Holdfast running beside it (after a live elevated test pass of the service, AMSI, Web Shield, firewall, rollback, and VPN).
+Running **Holdfast alone without Defender** should wait until Stage 3 (signed minifilter + ELAM + PPL) is signed, wired end-to-end, and independently tested.

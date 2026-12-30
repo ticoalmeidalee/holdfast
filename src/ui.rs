@@ -1,10 +1,11 @@
 //! The app window. Slow work runs on threads and hands results back through `Shared`.
 use crate::engine::{Engine, Finding, Level};
 use crate::scan::Progress;
-use crate::{clam, engine, guard, quarantine, scan, store, update, win};
+use crate::{amsi, clam, driver, engine, firewall, guard, optimize, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,20 @@ const WARN: Color32 = Color32::from_rgb(138, 86, 8);
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Home,
+    Shields,
+    Vpn,
+    Vault,
+    Optimize,
     Quarantine,
     Activity,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ActivityFilter {
+    All,
+    Blocked,
+    Warning,
+    Info,
 }
 
 struct Scan {
@@ -30,20 +43,74 @@ struct Scan {
     done: AtomicBool,
 }
 
+struct UnlockedVault {
+    master: String,
+    data: vault::VaultData,
+}
+
+impl Drop for UnlockedVault {
+    fn drop(&mut self) {
+        wipe_str(&mut self.master);
+    }
+}
+
+fn wipe_str(s: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
 #[derive(Default)]
 struct Shared {
     /// What the background task is doing, if one is running.
     task: Mutex<Option<String>>,
     /// Result of the last action: (is an error, text).
     message: Mutex<Option<(bool, String)>>,
+    /// Cached firewall block list refreshed on demand.
+    firewall_apps: Mutex<Option<Result<Vec<String>, String>>>,
+    /// Cached shadow copy snapshots refreshed on demand.
+    snapshots: Mutex<Option<Result<Vec<rollback::Snapshot>, String>>>,
+    /// Unlocked password vault (wiped on lock/exit).
+    vault: Mutex<Option<UnlockedVault>>,
+    /// Cached optimizer junk scan result.
+    junk: Mutex<Option<Result<optimize::JunkReport, String>>>,
+    /// Cached startup items + disabled backups.
+    startup: Mutex<Option<Result<(Vec<optimize::StartupItem>, Vec<optimize::DisabledItem>), String>>>,
 }
 
 struct App {
     page: Page,
+    filter: ActivityFilter,
     shared: Arc<Shared>,
     scan: Option<Arc<Scan>>,
     checked: Option<Instant>,
     protected: bool,
+    service_installed: bool,
+    service_running: bool,
+    amsi_installed: bool,
+    driver_installed: bool,
+    web_enabled: bool,
+    domain_count: usize,
+    domain_stamp: Option<(u64, std::time::SystemTime)>,
+    vpn: vpn::VpnView,
+    vault_exists: bool,
+    vault_pass: String,
+    vault_confirm: String,
+    vault_search: String,
+    new_title: String,
+    new_user: String,
+    new_pass: String,
+    new_url: String,
+    new_notes: String,
+    gen_len: usize,
+    generated: String,
+    revealed: HashSet<String>,
+    confirm_vault_delete: Option<String>,
     rules: bool,
     clam: bool,
     items: Vec<quarantine::Item>,
@@ -51,9 +118,19 @@ struct App {
     confirm_delete: Option<String>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        wipe_str(&mut self.vault_pass);
+        wipe_str(&mut self.vault_confirm);
+        wipe_str(&mut self.new_pass);
+        wipe_str(&mut self.new_notes);
+        wipe_str(&mut self.generated);
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([860.0, 640.0]).with_min_inner_size([560.0, 440.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 700.0]).with_min_inner_size([640.0, 480.0]),
         #[cfg(feature = "screenshot")] // eframe can only save screenshots with this renderer.
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -61,13 +138,47 @@ pub fn run() -> Result<(), String> {
     eframe::run_native("Holdfast", options, Box::new(|cc| {
         style(&cc.egui_ctx);
         let page = match std::env::var("HOLDFAST_PAGE").as_deref() {
+            Ok("shields") => Page::Shields,
+            Ok("vpn") => Page::Vpn,
+            Ok("vault") => Page::Vault,
+            Ok("optimize") => Page::Optimize,
             Ok("quarantine") => Page::Quarantine,
             Ok("activity") => Page::Activity,
             _ => Page::Home,
         };
         Ok(Box::new(App {
-            page, shared: Arc::default(), scan: None, checked: None, protected: false, rules: false, clam: false,
-            items: vec![], events: vec![], confirm_delete: None,
+            page,
+            filter: ActivityFilter::All,
+            shared: Arc::default(),
+            scan: None,
+            checked: None,
+            protected: false,
+            service_installed: false,
+            service_running: false,
+            amsi_installed: false,
+            driver_installed: false,
+            web_enabled: false,
+            domain_count: 0,
+            domain_stamp: None,
+            vpn: vpn::VpnView::default(),
+            vault_exists: false,
+            vault_pass: String::new(),
+            vault_confirm: String::new(),
+            vault_search: String::new(),
+            new_title: String::new(),
+            new_user: String::new(),
+            new_pass: String::new(),
+            new_url: String::new(),
+            new_notes: String::new(),
+            gen_len: 20,
+            generated: String::new(),
+            revealed: HashSet::new(),
+            confirm_vault_delete: None,
+            rules: false,
+            clam: false,
+            items: vec![],
+            events: vec![],
+            confirm_delete: None,
         }))
     }))
     .map_err(|e| e.to_string())
@@ -103,6 +214,22 @@ fn ago(time: u64) -> String {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(CARD)
@@ -118,6 +245,19 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 fn primary(text: &str, fill: Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(fill)
+}
+
+fn pill(ui: &mut Ui, label: &str, on: bool) {
+    let color = if on { SAFE } else { SOFT };
+    let text = format!("{label}: {}", if on { "On" } else { "Off" });
+    egui::Frame::new()
+        .fill(PAPER)
+        .stroke(Stroke::new(1.0, if on { SAFE } else { LINE }))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(color).strong());
+        });
 }
 
 impl App {
@@ -149,10 +289,41 @@ impl App {
             let engine = Engine::load();
             *shared.task.lock().unwrap() = Some(title.into());
             scan::run(&engine, &targets, quick, use_cache, &scan.progress);
-            scan.done.store(true, Relaxed);
+            scan.done.store(true, Ordering::Relaxed);
             let found = scan.progress.findings.lock().unwrap().len();
             store::log_event("info", format!("{title} finished: {found} found"));
             clam.map(|_| String::new()).map_err(|e| format!("Scanned without ClamAV: {e}"))
+        });
+    }
+
+    fn refresh_firewall(&mut self) {
+        let shared = self.shared.clone();
+        self.start("Checking Windows Firewall rules", move |_| {
+            let res = firewall::list();
+            *shared.firewall_apps.lock().unwrap() = Some(res.clone());
+            res.map(|a| format!("{} program(s) blocked by Holdfast", a.len()))
+        });
+    }
+
+    fn refresh_snapshots(&mut self) {
+        let shared = self.shared.clone();
+        self.start("Listing shadow copy snapshots", move |_| {
+            let res = rollback::list();
+            *shared.snapshots.lock().unwrap() = Some(res.clone());
+            res.map(|s| format!("Found {} shadow copy snapshot(s)", s.len()))
+        });
+    }
+
+    fn refresh_startup(&mut self) {
+        let shared = self.shared.clone();
+        self.start("Reading startup programs", move |_| {
+            let res: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
+            let msg = match &res {
+                Ok((active, disabled)) => Ok(format!("{} active startup item(s), {} switched off by Holdfast", active.len(), disabled.len())),
+                Err(e) => Err(e.clone()),
+            };
+            *shared.startup.lock().unwrap() = Some(res);
+            msg
         });
     }
 
@@ -162,6 +333,18 @@ impl App {
         }
         self.checked = Some(Instant::now());
         self.protected = guard::is_running();
+        self.service_installed = service::is_installed();
+        self.service_running = service::running();
+        self.amsi_installed = amsi::is_installed();
+        self.driver_installed = driver::is_driver_installed();
+        self.web_enabled = web::is_enabled();
+        let stamp = web::path().metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if stamp != self.domain_stamp {
+            self.domain_stamp = stamp;
+            self.domain_count = if stamp.is_some() { web::Domains::load().len() } else { 0 };
+        }
+        self.vpn = vpn::view();
+        self.vault_exists = vault::exists();
         self.rules = engine::rules_path().exists();
         self.clam = clam::is_installed();
         self.items = quarantine::list();
@@ -170,15 +353,17 @@ impl App {
 
     fn home(&mut self, ui: &mut Ui) {
         let busy = self.busy();
+        let any_guard = self.protected || self.service_running;
         card(ui, |ui| {
-            let (color, title, text) = match (self.protected, self.rules) {
-                (true, true) => (SAFE, "Protection is on", "New files and programs are checked as they appear."),
-                (true, false) => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
+            let (color, title, text) = match (self.service_running, self.protected, self.rules) {
+                (true, _, true) => (SAFE, "Full service protection is on", "SYSTEM guard is watching files, processes, scripts and ransomware canaries."),
+                (false, true, true) => (SAFE, "Protection is on", "New files and programs are checked as they appear. Install the service in Shields for tamper resistance."),
+                (_, _, false) if any_guard => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
                 _ => (ALERT, "Protection is off", "Holdfast only checks files when you run a scan."),
             };
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(28.0).strong().color(color));
+                    ui.label(RichText::new(title).size(26.0).strong().color(color));
                     ui.label(RichText::new(text).color(SOFT));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -198,6 +383,14 @@ impl App {
                         }
                     });
                 });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, "Service", self.service_running);
+                pill(ui, "AMSI", self.amsi_installed);
+                pill(ui, "Web Shield", self.web_enabled);
+                pill(ui, "VPN", self.vpn.running);
+                pill(ui, "Kernel Driver", self.driver_installed);
             });
         });
 
@@ -229,11 +422,11 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     let age = engine::rules_path().metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
                     ui.label(match age {
-                        Some(a) => format!("Rules updated {}", ago(store::now() - a.as_secs())),
+                        Some(a) => format!("Rules updated {}, {} web/scam domains loaded", ago(store::now() - a.as_secs()), self.domain_count),
                         None => "Rules not downloaded yet".into(),
                     });
                     if ui.button("Update now").clicked() {
-                        self.start("Updating detection rules", |_| update::run());
+                        self.start("Updating detection rules and web lists", |_| update::run());
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -252,14 +445,608 @@ impl App {
         });
     }
 
+    fn shields_page(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Tamper-Resistant Windows Service").size(18.0).strong());
+            let (status_text, color) = match (self.service_installed, self.service_running) {
+                (true, true) => ("Running as SYSTEM. Non-admin malware cannot stop it.", SAFE),
+                (true, false) => ("Installed, but currently stopped.", WARN),
+                (false, _) => ("Not installed. Only the per-user guard is available.", SOFT),
+            };
+            ui.label(RichText::new(status_text).color(color));
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if !self.service_installed {
+                        if ui.add(primary("Install service (Admin)", SAFE)).clicked() {
+                            self.start("Installing Holdfast service", |_| service::command("install-service", &[]));
+                        }
+                    } else {
+                        if ui.button("Reinstall / update service").clicked() {
+                            self.start("Updating Holdfast service", |_| service::command("install-service", &[]));
+                        }
+                        if ui.button("Remove service").clicked() {
+                            self.start("Removing Holdfast service", |_| service::command("uninstall-service", &[]));
+                        }
+                    }
+                });
+            });
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("AMSI In-Memory Script Shield").size(18.0).strong());
+            ui.label(RichText::new(amsi::status()).color(if self.amsi_installed { SAFE } else { SOFT }));
+            ui.add_enabled_ui(!busy, |ui| {
+                if self.amsi_installed {
+                    if ui.button("Remove AMSI shield").clicked() {
+                        self.start("Removing AMSI script shield", |_| amsi::uninstall());
+                    }
+                } else if ui.add(primary("Install AMSI shield (Admin)", SAFE)).clicked() {
+                    self.start("Installing AMSI script shield", |_| amsi::install());
+                }
+            });
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Web & Phishing Shield (System-Wide DNS)").size(18.0).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{} ({} domains loaded; fallback Quad9 9.9.9.9)",
+                    if self.web_enabled { "Blocking malicious and scam domains across all browsers" } else { "Off (command-line URL warnings only)" },
+                    self.domain_count
+                ))
+                .color(if self.web_enabled { SAFE } else { SOFT }),
+            );
+            ui.add_enabled_ui(!busy, |ui| {
+                if self.web_enabled {
+                    if ui.button("Disable Web Shield").clicked() {
+                        self.start("Disabling Web Shield", |_| web::disable());
+                    }
+                } else if ui.add(primary("Enable Web Shield (Admin)", SAFE)).clicked() {
+                    self.start("Enabling Web Shield", |_| web::enable());
+                }
+            });
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Windows Firewall Blocks").size(18.0).strong());
+            ui.label(RichText::new("Quarantined threats and ransomware suspects are blocked inbound and outbound.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Refresh blocked list").clicked() {
+                        self.refresh_firewall();
+                    }
+                    if ui.button("Clear all Holdfast rules (Admin)").clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Clearing firewall rules", move |_| {
+                            let msg = firewall::clear_elevated()?;
+                            *shared.firewall_apps.lock().unwrap() = Some(Ok(Vec::new()));
+                            Ok(msg)
+                        });
+                    }
+                });
+            });
+            let fw_state = self.shared.firewall_apps.lock().unwrap().clone();
+            match fw_state {
+                None => {
+                    ui.label(RichText::new("Press Refresh blocked list to inspect active Holdfast rules.").small().color(SOFT));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Could not read firewall rules: {e}")).small().color(ALERT));
+                }
+                Some(Ok(apps)) if apps.is_empty() => {
+                    ui.label(RichText::new("No programs are currently blocked.").small().color(SOFT));
+                }
+                Some(Ok(apps)) => {
+                    for app in apps {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    if ui.button("Unblock").clicked() {
+                                        let target = PathBuf::from(&app);
+                                        let shared = self.shared.clone();
+                                        self.start("Removing firewall rule", move |_| {
+                                            let msg = firewall::unblock_elevated(&target)?;
+                                            *shared.firewall_apps.lock().unwrap() = Some(firewall::list());
+                                            Ok(msg)
+                                        });
+                                    }
+                                });
+                                ui.add(egui::Label::new(RichText::new(&app).small()).truncate());
+                            });
+                        });
+                    }
+                }
+            }
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Ransomware Rollback (Volume Shadow Copies)").size(18.0).strong());
+            ui.label(RichText::new("Take clean snapshots and restore encrypted folders safely. Holdfast also blocks shadow-copy wipe commands.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary("Create C:\\ snapshot (Admin)", SAFE)).clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Creating Volume Shadow Copy snapshot", move |_| {
+                            let msg = rollback::create_snapshot("C:\\")?;
+                            if let Ok(snaps) = rollback::list() {
+                                *shared.snapshots.lock().unwrap() = Some(Ok(snaps));
+                            }
+                            Ok(msg)
+                        });
+                    }
+                    if ui.button("List snapshots").clicked() {
+                        self.refresh_snapshots();
+                    }
+                });
+            });
+            let snap_state = self.shared.snapshots.lock().unwrap().clone();
+            match snap_state {
+                None => {
+                    ui.label(RichText::new("Press List snapshots to check available restore points (listing may require admin).").small().color(SOFT));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small().color(WARN));
+                }
+                Some(Ok(snaps)) if snaps.is_empty() => {
+                    ui.label(RichText::new("No shadow copy snapshots exist yet.").small().color(SOFT));
+                }
+                Some(Ok(snaps)) => {
+                    for snap in snaps {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    if ui.button("Restore folder...").clicked()
+                                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                    {
+                                        let s = snap.clone();
+                                        self.start("Restoring folder from shadow copy", move |_| {
+                                            let res = rollback::restore_snapshot(&s, &dir)?;
+                                            let mut msg = format!(
+                                                "Restored {} file(s) ({} unchanged, {} skipped) to {}",
+                                                res.restored, res.unchanged, res.skipped, dir.display()
+                                            );
+                                            if !res.errors.is_empty() {
+                                                msg += &format!(" ({} error(s))", res.errors.len());
+                                            }
+                                            if res.errors.is_empty() { Ok(msg) } else { Err(msg) }
+                                        });
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(format!("{}  {}", snap.volume, snap.created)).strong());
+                                    ui.label(RichText::new(&snap.id).small().color(SOFT));
+                                });
+                            });
+                        });
+                    }
+                }
+            }
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Stage 3 Kernel Minifilter").size(18.0).strong());
+            ui.label(RichText::new(driver::status()).color(if self.driver_installed { SAFE } else { SOFT }));
+        });
+    }
+
+    fn vpn_page(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+        card(ui, |ui| {
+            let color = if self.vpn.running {
+                SAFE
+            } else if !self.vpn.client_installed {
+                WARN
+            } else {
+                SOFT
+            };
+            ui.label(RichText::new(if self.vpn.running { "VPN is connected" } else { "WireGuard VPN" }).size(24.0).strong().color(color));
+            ui.label(RichText::new(&self.vpn.summary).color(SOFT));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Import .conf file (Admin)").clicked()
+                        && let Some(file) = rfd::FileDialog::new().add_filter("WireGuard config", &["conf"]).pick_file()
+                    {
+                        self.start("Importing WireGuard configuration", move |_| vpn::import_file(&file));
+                    }
+                    if self.vpn.running {
+                        if ui.add(primary("Disconnect", ALERT)).clicked() {
+                            self.start("Disconnecting VPN", |_| vpn::disconnect_now());
+                        }
+                    } else if self.vpn.imported && self.vpn.client_installed {
+                        if ui.add(primary("Connect", SAFE)).clicked() {
+                            self.start("Connecting VPN", |_| vpn::connect_now());
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Holdfast drives the official WireGuard for Windows client. Import a .conf file from your VPN provider or your own server.")
+                    .small()
+                    .color(SOFT),
+            );
+        });
+    }
+
+    fn vault_page(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+        let is_unlocked = self.shared.vault.lock().unwrap().is_some();
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Password Generator").size(18.0).strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Slider::new(&mut self.gen_len, 12..=48).text("characters"));
+                if ui.button("Generate").clicked() {
+                    match vault::generate_password(self.gen_len) {
+                        Ok(pw) => self.generated = pw,
+                        Err(e) => *self.shared.message.lock().unwrap() = Some((true, e)),
+                    }
+                }
+                if !self.generated.is_empty() {
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(self.generated.clone());
+                        *self.shared.message.lock().unwrap() = Some((false, "Generated password copied to clipboard".into()));
+                    }
+                    ui.label(RichText::new(&self.generated).monospace());
+                }
+            });
+        });
+
+        if !self.vault_exists {
+            card(ui, |ui| {
+                ui.label(RichText::new("Create Local Password Vault").size(18.0).strong());
+                ui.label(RichText::new("Encrypted locally with Windows CNG AES-256-GCM (PBKDF2-SHA256, 600,000 rounds). Nothing leaves this PC.").color(SOFT));
+                ui.horizontal(|ui| {
+                    ui.label("Master passphrase (10+ chars):");
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Confirm passphrase:");
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_confirm).password(true));
+                });
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui.add(primary("Create vault", SAFE)).clicked() {
+                        if self.vault_pass != self.vault_confirm {
+                            *self.shared.message.lock().unwrap() = Some((true, "The two passphrases differ.".into()));
+                        } else {
+                            let master = self.vault_pass.clone();
+                            wipe_str(&mut self.vault_pass);
+                            wipe_str(&mut self.vault_confirm);
+                            let shared = self.shared.clone();
+                            self.start("Creating encrypted vault", move |_| {
+                                vault::create(&master)?;
+                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: vault::VaultData::default() });
+                                Ok("Password vault created and unlocked. Do not lose your master passphrase.".into())
+                            });
+                        }
+                    }
+                });
+            });
+            return;
+        }
+
+        if !is_unlocked {
+            card(ui, |ui| {
+                ui.label(RichText::new("Unlock Password Vault").size(18.0).strong());
+                ui.horizontal(|ui| {
+                    ui.label("Master passphrase:");
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.vault_pass).password(true));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.add(primary("Unlock", SAFE)).clicked() || (enter && !self.vault_pass.is_empty()) {
+                            let master = self.vault_pass.clone();
+                            wipe_str(&mut self.vault_pass);
+                            let shared = self.shared.clone();
+                            self.start("Unlocking password vault", move |_| {
+                                let data = vault::unlock(&master)?;
+                                let count = data.entries.len();
+                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data });
+                                Ok(format!("Vault unlocked ({count} entries)."))
+                            });
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Vault is unlocked").size(18.0).strong().color(SAFE));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Lock vault").clicked() {
+                        *self.shared.vault.lock().unwrap() = None;
+                        self.revealed.clear();
+                        self.confirm_vault_delete = None;
+                        *self.shared.message.lock().unwrap() = Some((false, "Vault locked and wiped from memory.".into()));
+                    }
+                });
+            });
+            ui.separator();
+            ui.label(RichText::new("Add entry").strong());
+            ui.horizontal(|ui| {
+                ui.label("Title:");
+                ui.text_edit_singleline(&mut self.new_title);
+                ui.label("Username:");
+                ui.text_edit_singleline(&mut self.new_user);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Password:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_pass).password(true));
+                if ui.button("Generate").clicked()
+                    && let Ok(pw) = vault::generate_password(self.gen_len)
+                {
+                    self.new_pass = pw;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("URL:");
+                ui.text_edit_singleline(&mut self.new_url);
+                ui.label("Notes:");
+                ui.text_edit_singleline(&mut self.new_notes);
+            });
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.add(primary("Save entry", SAFE)).clicked() {
+                    if self.new_title.trim().is_empty() || self.new_pass.is_empty() {
+                        *self.shared.message.lock().unwrap() = Some((true, "Title and password are required.".into()));
+                    } else {
+                        let entry = vault::Entry {
+                            id: format!("{}-{}", store::now(), self.new_title.len()),
+                            title: self.new_title.trim().to_owned(),
+                            username: self.new_user.trim().to_owned(),
+                            password: self.new_pass.clone(),
+                            url: self.new_url.trim().to_owned(),
+                            notes: self.new_notes.trim().to_owned(),
+                            updated: store::now(),
+                        };
+                        self.new_title.clear();
+                        self.new_user.clear();
+                        wipe_str(&mut self.new_pass);
+                        self.new_url.clear();
+                        wipe_str(&mut self.new_notes);
+                        let master = self.shared.vault.lock().unwrap().as_ref().map(|v| v.master.clone());
+                        if let Some(master) = master {
+                            let shared = self.shared.clone();
+                            self.start("Encrypting and saving vault", move |_| {
+                                // Re-unlock fresh before saving so concurrent CLI additions are never lost.
+                                let mut fresh = vault::unlock(&master)?;
+                                let title = entry.title.clone();
+                                fresh.entries.push(entry);
+                                vault::save(&master, &fresh)?;
+                                *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: fresh });
+                                Ok(format!("Saved {title} to vault."))
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let snapshot: Vec<(String, String, String, String, String, String)> = self
+            .shared
+            .vault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|v| {
+                v.data
+                    .entries
+                    .iter()
+                    .map(|e| (e.id.clone(), e.title.clone(), e.username.clone(), e.password.clone(), e.url.clone(), e.notes.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Saved entries ({})", snapshot.len())).size(18.0).strong());
+                ui.label("Search:");
+                ui.text_edit_singleline(&mut self.vault_search);
+            });
+            let q = self.vault_search.trim().to_lowercase();
+            let mut shown = 0;
+            for (id, title, username, password, url, notes) in snapshot {
+                if !q.is_empty() && !title.to_lowercase().contains(&q) && !username.to_lowercase().contains(&q) && !url.to_lowercase().contains(&q) {
+                    continue;
+                }
+                shown += 1;
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&title).strong());
+                    if !username.is_empty() {
+                        ui.label(RichText::new(&username).color(SOFT));
+                    }
+                    if !url.is_empty() {
+                        ui.label(RichText::new(&url).small().color(SOFT));
+                    }
+                });
+                if !notes.is_empty() {
+                    ui.label(RichText::new(&notes).small().color(SOFT));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let is_shown = self.revealed.contains(&id);
+                    if is_shown {
+                        ui.label(RichText::new(&password).monospace());
+                        if ui.button("Hide").clicked() {
+                            self.revealed.remove(&id);
+                        }
+                    } else if ui.button("Show password").clicked() {
+                        self.revealed.insert(id.clone());
+                    }
+                    if ui.button("Copy password").clicked() {
+                        ui.ctx().copy_text(password.clone());
+                        *self.shared.message.lock().unwrap() = Some((false, format!("Copied password for {title}.")));
+                    }
+                    if !username.is_empty() && ui.button("Copy username").clicked() {
+                        ui.ctx().copy_text(username.clone());
+                        *self.shared.message.lock().unwrap() = Some((false, format!("Copied username for {title}.")));
+                    }
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if self.confirm_vault_delete.as_deref() == Some(id.as_str()) {
+                            if ui.add(primary("Confirm delete", ALERT)).clicked() {
+                                self.confirm_vault_delete = None;
+                                self.revealed.remove(&id);
+                                let master = self.shared.vault.lock().unwrap().as_ref().map(|v| v.master.clone());
+                                if let Some(master) = master {
+                                    let shared = self.shared.clone();
+                                    let del_id = id.clone();
+                                    let del_title = title.clone();
+                                    self.start("Updating vault", move |_| {
+                                        let mut fresh = vault::unlock(&master)?;
+                                        fresh.entries.retain(|e| e.id != del_id);
+                                        vault::save(&master, &fresh)?;
+                                        *shared.vault.lock().unwrap() = Some(UnlockedVault { master, data: fresh });
+                                        Ok(format!("Deleted {del_title} from vault."))
+                                    });
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_vault_delete = None;
+                            }
+                        } else if ui.button("Delete").clicked() {
+                            self.confirm_vault_delete = Some(id.clone());
+                        }
+                    });
+                });
+            }
+            if shown == 0 {
+                ui.label(RichText::new("No matching entries.").small().color(SOFT));
+            }
+        });
+    }
+
+    fn optimize_page(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Temporary File Cleanup").size(18.0).strong());
+            ui.label(RichText::new("Scans %TEMP% and CrashDumps for files untouched for at least 24 hours. Skips symlinks and files in use.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary("Scan temporary files", SAFE)).clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Scanning old temporary files", move |_| {
+                            let res = optimize::scan_junk();
+                            *shared.junk.lock().unwrap() = Some(res.clone());
+                            res.map(|r| format!("Up to {} file(s) ({}) can be cleaned", r.files, format_bytes(r.bytes)))
+                        });
+                    }
+                    if ui.button("Clean old temporary files").clicked() {
+                        let shared = self.shared.clone();
+                        self.start("Cleaning old temporary files", move |_| {
+                            let res = optimize::clean_junk()?;
+                            *shared.junk.lock().unwrap() = Some(Ok(optimize::JunkReport::default()));
+                            Ok(format!("Removed {} file(s) ({})", res.files, format_bytes(res.bytes)))
+                        });
+                    }
+                });
+            });
+            match self.shared.junk.lock().unwrap().as_ref() {
+                None => {}
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small().color(ALERT));
+                }
+                Some(Ok(r)) => {
+                    ui.label(RichText::new(format!("Last scan: up to {} file(s), {}", r.files, format_bytes(r.bytes))).small().color(SOFT));
+                }
+            }
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Startup Programs").size(18.0).strong());
+            ui.label(RichText::new("Switch off user-scope sign-in programs reversibly. Holdfast keeps a backup so any change can be undone.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.button("Refresh startup list").clicked() {
+                    self.refresh_startup();
+                }
+            });
+            let data: Option<Result<(Vec<(String, String, &'static str, bool)>, Vec<optimize::DisabledItem>), String>> = self
+                .shared
+                .startup
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|r| {
+                    r.as_ref()
+                        .map(|(a, d)| (a.iter().map(|i| (i.name.clone(), i.command.clone(), i.source, i.can_toggle)).collect(), d.clone()))
+                        .map_err(Clone::clone)
+                });
+            match data {
+                None => {
+                    ui.label(RichText::new("Press Refresh startup list to inspect sign-in programs.").small().color(SOFT));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small().color(ALERT));
+                }
+                Some(Ok((active, disabled))) => {
+                    for (name, command, source, can_toggle) in active {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(!busy && can_toggle, |ui| {
+                                    if can_toggle && ui.button("Disable").clicked() {
+                                        let target = name.clone();
+                                        let shared = self.shared.clone();
+                                        self.start("Switching off startup program", move |_| {
+                                            optimize::disable_user_startup(&target)?;
+                                            let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
+                                            *shared.startup.lock().unwrap() = Some(next);
+                                            Ok(format!("Switched off {target}."))
+                                        });
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(format!("{name} ({source})")).strong());
+                                    ui.add(egui::Label::new(RichText::new(&command).small().color(SOFT)).truncate());
+                                });
+                            });
+                        });
+                    }
+                    if !disabled.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Switched off by Holdfast").strong().color(WARN));
+                        for item in disabled {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        if ui.button("Re-enable").clicked() {
+                                            let target = item.name.clone();
+                                            let shared = self.shared.clone();
+                                            self.start("Re-enabling startup program", move |_| {
+                                                optimize::enable_user_startup(&target)?;
+                                                let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
+                                                *shared.startup.lock().unwrap() = Some(next);
+                                                Ok(format!("Re-enabled {target}."))
+                                            });
+                                        }
+                                    });
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(&item.name).strong());
+                                        ui.add(egui::Label::new(RichText::new(&item.command).small().color(SOFT)).truncate());
+                                    });
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn scan_status(&mut self, ui: &mut Ui, scan: &Scan) {
         let p = &scan.progress;
-        let done = scan.done.load(Relaxed);
-        let checked = p.scanned.load(Relaxed) + p.cached.load(Relaxed);
+        let done = scan.done.load(Ordering::Relaxed);
+        let checked = p.scanned.load(Ordering::Relaxed) + p.cached.load(Ordering::Relaxed);
         let findings = p.findings.lock().unwrap().clone();
         ui.separator();
         if done {
-            let stopped = p.cancel.load(Relaxed);
+            let stopped = p.cancel.load(Ordering::Relaxed);
             let (text, color) = match (findings.len(), stopped) {
                 (0, false) => ("No threats found".to_string(), SAFE),
                 (0, true) => ("Stopped early, nothing found so far".into(), WARN),
@@ -272,7 +1059,7 @@ impl App {
                 ui.spinner();
                 ui.label(format!("{checked} files checked"));
                 if ui.button("Stop").clicked() {
-                    p.cancel.store(true, Relaxed);
+                    p.cancel.store(true, Ordering::Relaxed);
                 }
             });
             let current = p.current.lock().unwrap().display().to_string();
@@ -280,7 +1067,7 @@ impl App {
         }
         if done {
             let mut line = format!("{checked} files checked");
-            for (n, what) in [(p.incomplete.load(Relaxed), "could not be fully checked"), (p.cloud_only.load(Relaxed), "online-only files skipped")] {
+            for (n, what) in [(p.incomplete.load(Ordering::Relaxed), "could not be fully checked"), (p.cloud_only.load(Ordering::Relaxed), "online-only files skipped")] {
                 if n > 0 {
                     line += &format!(", {n} {what}");
                 }
@@ -328,6 +1115,11 @@ impl App {
     }
 
     fn quarantine_page(&mut self, ui: &mut Ui) {
+        if self.service_running {
+            card(ui, |ui| {
+                ui.label(RichText::new("The Windows service keeps its own SYSTEM quarantine vault separately for security. This list shows threats quarantined by your user account.").small().color(SOFT));
+            });
+        }
         if self.items.is_empty() {
             card(ui, |ui| ui.label("Quarantine is empty. Threats Holdfast removes are kept here so you can undo a mistake."));
         }
@@ -366,12 +1158,34 @@ impl App {
         }
     }
 
-    fn activity(&self, ui: &mut Ui) {
-        card(ui, |ui| {
-            if self.events.is_empty() {
-                ui.label("Nothing has happened yet.");
+    fn activity(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (f, label) in [
+                (ActivityFilter::All, "All"),
+                (ActivityFilter::Blocked, "Blocked"),
+                (ActivityFilter::Warning, "Warnings"),
+                (ActivityFilter::Info, "Info"),
+            ] {
+                let on = self.filter == f;
+                let text = RichText::new(label).color(if on { SAFE } else { SOFT });
+                if ui.add(egui::Button::new(if on { text.strong() } else { text })).clicked() {
+                    self.filter = f;
+                }
             }
+        });
+        card(ui, |ui| {
+            let mut shown = 0;
             for e in &self.events {
+                let matches = match self.filter {
+                    ActivityFilter::All => true,
+                    ActivityFilter::Blocked => e.kind == "blocked",
+                    ActivityFilter::Warning => e.kind == "warning",
+                    ActivityFilter::Info => e.kind != "blocked" && e.kind != "warning",
+                };
+                if !matches {
+                    continue;
+                }
+                shown += 1;
                 let (word, color) = match e.kind.as_str() {
                     "blocked" => ("Blocked", ALERT),
                     "warning" => ("Warning", WARN),
@@ -380,6 +1194,9 @@ impl App {
                 ui.label(RichText::new(format!("{word}, {}", ago(e.time))).small().color(color));
                 ui.add(egui::Label::new(&e.text).wrap());
                 ui.add_space(6.0);
+            }
+            if shown == 0 {
+                ui.label("Nothing matching this filter yet.");
             }
         });
     }
@@ -394,7 +1211,15 @@ impl eframe::App for App {
                 ui.label(RichText::new("Holdfast").size(20.0).strong());
                 ui.add_space(16.0);
                 let kept = format!("Quarantine ({})", self.items.len());
-                for (page, name) in [(Page::Home, "Home"), (Page::Quarantine, kept.as_str()), (Page::Activity, "Activity")] {
+                for (page, name) in [
+                    (Page::Home, "Home"),
+                    (Page::Shields, "Shields"),
+                    (Page::Vpn, "VPN"),
+                    (Page::Vault, "Vault"),
+                    (Page::Optimize, "Optimize"),
+                    (Page::Quarantine, kept.as_str()),
+                    (Page::Activity, "Activity"),
+                ] {
                     let on = self.page == page;
                     let text = RichText::new(name).color(if on { SAFE } else { SOFT });
                     let text = if on { text.strong().underline() } else { text };
@@ -415,6 +1240,10 @@ impl eframe::App for App {
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Home => self.home(ui),
+                Page::Shields => self.shields_page(ui),
+                Page::Vpn => self.vpn_page(ui),
+                Page::Vault => self.vault_page(ui),
+                Page::Optimize => self.optimize_page(ui),
                 Page::Quarantine => self.quarantine_page(ui),
                 Page::Activity => self.activity(ui),
             });

@@ -498,6 +498,59 @@ fn letter_case_stats(s: &str) -> (usize, usize, usize) {
     (upper, lower, transitions)
 }
 
+/// Detects commands that wipe Volume Shadow Copies or Windows recovery to block ransomware rollback.
+/// Never matches read-only inspection commands such as `vssadmin list shadows` or `bcdedit /enum`.
+pub fn ransomware_command(program: &Path, command: &str) -> Option<&'static str> {
+    let stem = program.file_stem()?.to_string_lossy().to_lowercase();
+    let lower = command.replace(['"', '\''], "").to_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let has_word = |w: &str| tokens.iter().any(|&t| t == w);
+    match stem.as_str() {
+        "vssadmin" => {
+            if has_word("delete") && has_word("shadows") {
+                return Some("vssadmin tried to delete Volume Shadow Copies");
+            }
+            if has_word("resize") && has_word("shadowstorage") {
+                return Some("vssadmin tried to resize Volume Shadow Copy storage");
+            }
+            None
+        }
+        "wmic" => {
+            if lower.contains("shadowcopy") && has_word("delete") {
+                return Some("wmic tried to delete Volume Shadow Copies");
+            }
+            None
+        }
+        "wbadmin" => {
+            if has_word("delete") && (has_word("catalog") || has_word("systemstatebackup") || has_word("backup")) {
+                return Some("wbadmin tried to delete Windows backups");
+            }
+            None
+        }
+        "bcdedit" => {
+            let sets = has_word("/set") || has_word("-set");
+            if sets && lower.contains("recoveryenabled") && has_word("no") {
+                return Some("bcdedit tried to disable Windows recovery");
+            }
+            if sets && lower.contains("bootstatuspolicy") && lower.contains("ignoreallfailures") {
+                return Some("bcdedit tried to hide boot recovery prompts");
+            }
+            None
+        }
+        "powershell" | "pwsh" => {
+            let combined = format!("{lower} {}", decoded(command).unwrap_or_default().to_lowercase());
+            let clean = combined.replace(['`', '"', '\''], "").replace(" + ", "").replace('+', "");
+            if clean.contains("win32_shadowcopy")
+                && (clean.contains(".delete(") || clean.contains("remove-ciminstance") || clean.contains("remove-wmiobject"))
+            {
+                return Some("PowerShell tried to delete Volume Shadow Copies");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Why this command line looks like an attack that runs code without a file. Empty when it does not.
 pub fn suspicious(host: &str, command: &str) -> Vec<&'static str> {
     // Quotes are dropped because 'http' may be split up or quoted in the middle.
@@ -737,5 +790,34 @@ mod tests {
         }
         let huge = "a1b2c3 ".repeat(10_000);
         assert!(redact(&huge).chars().count() <= 32_768);
+    }
+
+    #[test]
+    fn shadow_copy_and_recovery_wipes_are_detected() {
+        for (exe, cmd) in [
+            (r"C:\Windows\System32\vssadmin.exe", "vssadmin delete shadows /all /quiet"),
+            (r"C:\Windows\System32\vssadmin.exe", "vssadmin.exe Resize ShadowStorage /For=C: /On=C: /MaxSize=401MB"),
+            (r"C:\Windows\System32\wbem\WMIC.exe", "wmic shadowcopy delete /nointeractive"),
+            (r"C:\Windows\System32\wbadmin.exe", "wbadmin delete catalog -quiet"),
+            (r"C:\Windows\System32\wbadmin.exe", "wbadmin delete systemstatebackup -keepVersions:0"),
+            (r"C:\Windows\System32\bcdedit.exe", "bcdedit /set {default} recoveryenabled No"),
+            (r"C:\Windows\System32\bcdedit.exe", "bcdedit /set {default} bootstatuspolicy ignoreallfailures"),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell -c \"Get-CimInstance Win32_ShadowCopy | Remove-CimInstance\""),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                &format!("powershell -enc {}", encode("Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }")),
+            ),
+        ] {
+            assert!(ransomware_command(Path::new(exe), cmd).is_some(), "expected detection for {cmd}");
+        }
+        for (exe, cmd) in [
+            (r"C:\Windows\System32\vssadmin.exe", "vssadmin list shadows"),
+            (r"C:\Windows\System32\wbem\WMIC.exe", "wmic shadowcopy list brief"),
+            (r"C:\Windows\System32\wbadmin.exe", "wbadmin get versions"),
+            (r"C:\Windows\System32\bcdedit.exe", "bcdedit /enum"),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell -c \"Get-CimInstance Win32_ShadowCopy\""),
+        ] {
+            assert!(ransomware_command(Path::new(exe), cmd).is_none(), "false positive on {cmd}");
+        }
     }
 }

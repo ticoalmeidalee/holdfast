@@ -1,15 +1,20 @@
 #![windows_subsystem = "windows"]
 //! Holdfast: an original open source antivirus for Windows.
+mod amsi;
 mod clam;
+mod driver;
 mod engine;
 mod firewall;
 mod guard;
+mod optimize;
 mod quarantine;
+mod rollback;
 mod scan;
 mod service;
 mod store;
 mod ui;
 mod update;
+mod vault;
 mod vpn;
 mod web;
 mod win;
@@ -39,6 +44,29 @@ const HELP: &str = "Holdfast antivirus
   holdfast vpn connect          turn the VPN on (needs WireGuard for Windows)
   holdfast vpn disconnect       turn the VPN off
   holdfast vpn status           show whether the VPN is on
+  holdfast web enable           block malicious/phishing domains across browsers (needs admin)
+  holdfast web disable          turn off system-wide Web Shield and restore DNS
+  holdfast web status           show Web Shield status
+  holdfast amsi install         enable in-memory script blocking (needs admin)
+  holdfast amsi uninstall       remove the AMSI script shield
+  holdfast amsi status          show AMSI script shield status
+  holdfast driver status        show Stage 3 kernel minifilter status
+  holdfast firewall list        list programs blocked by Holdfast in Windows Firewall
+  holdfast firewall unblock <path>  remove Holdfast firewall rules for a program
+  holdfast firewall clear       remove all Holdfast firewall rules
+  holdfast rollback list        list Windows shadow copy snapshots
+  holdfast rollback snapshot    create a new shadow copy snapshot (needs admin)
+  holdfast rollback restore <id> <path>  restore files from a snapshot
+  holdfast vault create         set up the password vault (asks for a master passphrase)
+  holdfast vault status         show whether the password vault is set up
+  holdfast vault list           list what is in the vault, without the passwords
+  holdfast vault add <title> <username> [url]  store a password, or generate one
+  holdfast vault generate [length]  make a random password
+      The passphrase can also come from standard input or HOLDFAST_VAULT_PASS.
+  holdfast optimize scan        show how many old temporary files can go
+  holdfast optimize clean       remove temporary files untouched for a day
+  holdfast optimize startup     list programs that start at sign-in
+  holdfast optimize startup disable <name>  stop one of yours from starting (undo with enable)
 
 Exit codes: 0 clean, 1 threats found, 2 error";
 
@@ -64,6 +92,19 @@ fn main() -> ExitCode {
         }
         "install-service" | "uninstall-service" => report(service::command(&args[0], rest).map(|s| println!("{s}"))),
         "vpn" => report(vpn::command(rest).map(|s| println!("{s}"))),
+        "web" => report(web::command(rest).map(|s| println!("{s}"))),
+        "amsi" => report(amsi::command(rest).map(|s| println!("{s}"))),
+        "driver" => report(match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["status"] | [] => {
+                println!("{}", driver::status());
+                Ok(())
+            }
+            _ => Err("use holdfast driver status".into()),
+        }),
+        "firewall" => report(firewall::command(rest).map(|s| println!("{s}"))),
+        "rollback" => report(rollback::command(rest).map(|s| println!("{s}"))),
+        "vault" => report(vault::command(rest).map(|s| println!("{s}"))),
+        "optimize" => report(optimize::command(rest).map(|s| println!("{s}"))),
         // Started by Windows only, so it is not in the help.
         "service" => report(service::run()),
         "add-hashes" if rest.len() == 1 => report((|| {

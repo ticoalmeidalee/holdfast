@@ -1,35 +1,25 @@
 # Holdfast
 
-An open source antivirus for Windows 10 and 11 (64-bit) in one .exe. No account, no telemetry. Files never leave the PC.
+An open source antivirus and security suite for Windows 10 and 11 (64-bit) (`holdfast.exe` + `holdfast_amsi.dll`, plus Stage 3 WDK minifilter scaffold in `driver/`). No account, no telemetry. Files never leave the PC.
 
-**Status: MVP. Use it beside Bitdefender or Microsoft Defender, not instead of them.** See [PLAN.md](PLAN.md).
+**Status: Complete user-mode suite (Stages 1–2 + VSS Rollback + DNS Web Shield + AMSI + VPN + Password Vault + Optimizer) and WDK-verified Stage 3 driver scaffold. Use it beside Microsoft Defender until Stage 3 drivers are Microsoft-signed.** See [PLAN.md](PLAN.md).
 
 ## Use
 
-1. Run `holdfast.exe`. The build is not code-signed, so Windows SmartScreen may warn on other PCs.
-2. Press **Turn on**. It downloads the detection rules, copies itself to `%LOCALAPPDATA%\Holdfast` and starts at sign-in.
-3. Optional: press **Add ClamAV** for far more signatures. It is a 226 MB download and uses over 1 GB of memory.
+1. Run `holdfast.exe` (keep `holdfast_amsi.dll` beside it if you want AMSI). The build is not code-signed, so Windows SmartScreen may warn on other PCs.
+2. Press **Turn on**. It downloads detection rules and malware/scam domain lists, copies itself to `%LOCALAPPDATA%\Holdfast`, and starts at sign-in.
+3. Open **Shields** to install the tamper-resistant Windows service, enable the AMSI in-memory script shield, turn on the system-wide DNS Web Shield (`127.0.0.53` with Quad9 fallback), inspect/unblock Windows Firewall rules, or create/restore Volume Shadow Copy snapshots.
+4. Open **VPN** to import a WireGuard `.conf` and connect/disconnect (requires official WireGuard for Windows).
+5. Open **Vault** for the offline AES-256-GCM password manager and generator, or **Optimize** for 24h+ temp cleanup and reversible startup control.
+6. Optional: press **Add ClamAV** on Home for far more signatures (226 MB download, over 1 GB memory).
 
-Confirmed threats that the guard finds are quarantined automatically. Suspicious files are only reported, as is anything in the
-Windows folder or signed by a trusted publisher and matched only by a rule. Scans never remove anything until you choose to.
+Confirmed threats that the guard finds are quarantined automatically and blocked in Windows Firewall. Suspicious files are only reported, as is anything in the Windows folder or signed by a trusted publisher and matched only by a rule. Scans never remove anything until you choose to.
 
-The guard also checks how PowerShell, Windows Script Host and similar programs are started. A confirmed malicious script is
-quarantined. Command lines that only look like an attack are reported and never stopped.
+For stronger protection install the Windows service from **Shields** or `holdfast install-service`. It copies Holdfast to `Program Files` and runs as `SYSTEM`, so non-admin malware cannot stop it. `holdfast uninstall-service` removes the service, firewall rules, Web Shield DNS settings, AMSI registration, and VPN tunnel/config.
 
-A quick scan covers files that arrived in the last 30 days, startup items and running programs. A full scan covers everything
-and can take hours with ClamAV, which needs many seconds for some documents and installers. Later folder and quick scans skip
-files that have not changed. Files over 128 MB are only compared with known hashes, and the results say so.
+Run `holdfast help` for the full command line. In PowerShell add `| Out-Host` so it waits for output.
 
-For stronger protection run `holdfast install-service`. It copies Holdfast to `Program Files` and also runs the guard as a
-Windows service, so malware without administrator rights cannot stop it. Windows asks for permission first. The service has
-its own quarantine and does not use ClamAV, and the window does not show it, so keep **Turn on** active too.
-`holdfast uninstall-service` removes it.
-
-Run `holdfast help` for the command line. In PowerShell add `| Out-Host` so it waits for the output.
-
-To check that it works: `holdfast test-file "%USERPROFILE%\Downloads\test.txt"`. The file should vanish into quarantine.
-
-To remove it: press **Turn off**, then delete `%LOCALAPPDATA%\Holdfast`. That also deletes quarantined files.
+To check that protection works: `holdfast test-file "%USERPROFILE%\Downloads\test.txt"`. The file should vanish into quarantine.
 
 ## Known hashes
 
@@ -37,10 +27,8 @@ abuse.ch offers a large malware hash list with a free account. Download an expor
 
 ## Build
 
-`cargo build --release` with the Rust MSVC toolchain. The result is `target\release\holdfast.exe`.
+`cargo build --release --workspace` with the Rust MSVC toolchain. Outputs are `target\release\holdfast.exe` and `target\release\holdfast_amsi.dll`. See [driver/README.md](driver/README.md) for the Stage 3 WDK kernel minifilter build and signing checklist.
 
 ## Credits
 
-Detection uses [YARA-X](https://github.com/VirusTotal/yara-x), rules from [YARA Forge](https://github.com/YARAHQ/yara-forge)
-and optionally [ClamAV](https://www.clamav.net). Rules and ClamAV are downloaded from their own projects under their own
-licenses and are not included here.
+Detection uses [YARA-X](https://github.com/VirusTotal/yara-x), rules from [YARA Forge](https://github.com/YARAHQ/yara-forge), domain blocklists from [ShadowWhisperer/BlockLists](https://github.com/ShadowWhisperer/BlockLists), and optionally [ClamAV](https://www.clamav.net). External lists and ClamAV are downloaded from their own projects under their own licenses and are not included here.

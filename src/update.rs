@@ -29,10 +29,18 @@ pub fn run() -> Result<String, String> {
 }
 
 fn refresh_domains() -> Result<(), String> {
-    let bytes = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Malware", "8388608")?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-    crate::web::Domains::parse(text)?;
-    store::write_atomic(&crate::web::path(), &bytes).map_err(|e| e.to_string())
+    let malware = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Malware", "8388608")?;
+    let mut combined = String::from_utf8(malware).map_err(|e| e.to_string())?;
+    // Merge the Scam/Phishing feed when reachable; Malware already covers core phishing too.
+    if let Ok(scam) = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Scam", "4194304")
+        && let Ok(text) = std::str::from_utf8(&scam)
+        && crate::web::Domains::parse(text).is_ok()
+    {
+        combined.push('\n');
+        combined.push_str(text);
+    }
+    crate::web::Domains::parse(&combined)?;
+    store::write_atomic(&crate::web::path(), combined.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn download(url: &str, limit: &str) -> Result<Vec<u8>, String> {

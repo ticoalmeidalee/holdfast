@@ -1,23 +1,25 @@
 # Holdfast
 
 ## Current State
-Phase 2 adds offline web warnings and Windows Firewall blocks for flagged programs. A WireGuard VPN (import, connect, disconnect, status) drives the official WireGuard for Windows client.
-MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. Stages and limits are in PLAN.md.
-The deferred-gap round is closed: canaries refresh every 5 minutes, the overload re-check covers each user's Temp and Startup, the per-user guard stands by while the service runs, uninstall-service removes the VPN tunnel and stored config, command-line redaction catches bare secrets and short secret flags, and the VPN checks folder ownership on import and connect, hides split keys, and keeps its own error codes apart from Windows'.
-No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
+Holdfast is a two-crate Rust workspace (`holdfast.exe` + `holdfast_amsi.dll`) plus a WDK-verified Stage 3 kernel minifilter scaffold (`driver/`). All user-mode phases of PLAN.md are built, audited by GPT-6.3-astra, hardened, and wired into a 7-tab desktop UI (Home, Shields, VPN, Vault, Optimize, Quarantine, filtered Activity):
+- Detection & guard: YARA-X, optional ClamAV, hash lists, process/script monitor, ransomware canaries + shadow-copy wipe blocking.
+- Hardened shields: Volume Shadow Copy rollback (`src/rollback.rs`, reparse-safe ancestor checks, junction pruning, 64 KB streaming, versioned backups), system-wide local DNS Web Shield (`src/web.rs`, `127.0.0.53:53`, backup persisted before mutation, RFC 5452 validation, Quad9 fallback), AMSI COM provider (`amsi/` -> `holdfast_amsi.dll` + `src/amsi.rs`, chunked `IAmsiStream::Read`, PE64 validation), Windows Firewall management (`src/firewall.rs`), WireGuard VPN (`src/vpn.rs`), SYSTEM service (`src/service.rs`).
+- Phase 4 suite: offline CNG AES-256-GCM Password Vault (`src/vault.rs`) and safe reversible Startup & Junk Optimizer (`src/optimize.rs`).
+- Stage 3 scaffold: `driver/holdfast_minifilt.c`, `protocol.h`, `holdfast_minifilt.inf`, `driver/README.md` (compiled & linked against WDK 10.0.26100.6584, passed `InfVerif /w`) + Rust ABI bridge (`src/driver.rs`, compile-time 2,064B / 8B checks).
+No license file yet: the owner has to choose one before publishing. Local-only repo at `C:\Users\ticoa\Desktop\work\holdfast`, nothing pushed.
 
-## Known gaps (deferred, not fixed)
-- Web warnings cover visible HTTP(S) launch URLs and selected UTF-8 files. There is no browser or network interception.
-- Firewall changes need elevation and Windows PowerShell. Rules follow the executable path. Restore removes its rules and uninstall-service clears all Holdfast rules, including canary blocks. Live elevated firewall changes remain untested.
-- Redaction trades precision for coverage: technical identifiers that mix letters and digits (`SHA256`, `user123`) are redacted, and a bare secret of ordinary lowercase letters shorter than 20 characters still leaks unless a keyword precedes it. Key pieces shorter than 22 characters (an uneven split) still leak from WireGuard output; mixed-case paths with forward slashes are over-redacted from 22 characters.
-- The per-user guard stands by while the service reports running. If the service dies without the user guard noticing, coverage pauses until `restart_on_failure` brings it back; untested live.
-- A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
-- The VPN needs the official WireGuard for Windows installed separately; it is not bundled. No live tunnel, UAC step, or import into Program Files has been tested. There is no server picker and no VPN button in the window. Holdfast brings no VPN servers, so the user supplies a config from a provider or their own server.
-- The stored VPN config is protected by folder permissions, not encrypted.
+## Known gaps (deferred or externally gated)
+- Stage 3 kernel minifilter, ELAM driver, and PPL anti-tamper require a company identity, EV certificate, Microsoft-assigned altitude, WHQL signing, MVI membership, and a connected `FltMgr` user-mode client loop in `service.rs`.
+- Live elevated paths have not yet been run end-to-end (needs a VM or the owner present for UAC): service install/start/stop/recovery, live AMSI registration in PowerShell, live Web Shield adapter DNS switching/restoration, live Windows Firewall COM mutations, live Volume Shadow Copy creation/restore, live WireGuard tunnel/Program Files import, and live `optimize clean` / startup toggling.
+- `holdfast_amsi.dll` is unsigned; it loads on default Windows 10/11 (`AMSI\FeatureBits=1`), but strict code-integrity/PPL environments (`FeatureBits=2`) require an Authenticode-signed DLL.
+- Redaction trades precision for coverage: mixed letter+digit technical identifiers (`SHA256`, `user123`) are redacted; lowercase bare secrets < 20 chars leak without a keyword; uneven split WireGuard keys < 22 chars leak.
+- The per-user guard stands by while the service reports running; live service recovery (`restart_on_failure`) is untested.
+- The VPN needs WireGuard for Windows installed separately and a user-supplied `.conf`; stored config is protected by folder ACL + owner checks rather than encryption.
+- `optimize` startup list omits entries disabled in Task Manager and 32-bit all-users keys. `vault` CLI passphrase entry may echo in Git Bash's mintty (works hidden in Windows Terminal / PowerShell / cmd and the desktop UI).
 
 ## Commands
-- `cargo test`, `cargo build --release`
-- Window screenshot: build with `--features screenshot`, set `EFRAME_SCREENSHOT_TO=out.png`, optional `HOLDFAST_PAGE=quarantine|activity`
+- `cargo test --workspace`, `cargo build --release --workspace`
+- Window screenshot: build with `--features screenshot`, set `EFRAME_SCREENSHOT_TO=out.png`, optional `HOLDFAST_PAGE=shields|vpn|vault|optimize|quarantine|activity`
 
 ## Traps
 - Test the guard only with a debug build plus `HOLDFAST_DATA` and `HOLDFAST_WATCH`. Without them it acts on real files and processes.

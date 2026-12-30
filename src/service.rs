@@ -127,7 +127,7 @@ pub fn running() -> bool {
     unsafe { QueryServiceStatus(service.0, &mut status) != 0 && status.dwCurrentState == SERVICE_RUNNING }
 }
 
-fn is_installed() -> bool {
+pub fn is_installed() -> bool {
     let found = manager(SC_MANAGER_CONNECT).and_then(|m| open(&m, SERVICE_QUERY_STATUS));
     !found.is_err_and(|e| is_error(&e, ERROR_SERVICE_DOES_NOT_EXIST))
 }
@@ -178,10 +178,16 @@ fn install_now() -> io::Result<()> {
 }
 
 fn uninstall_now() -> io::Result<()> {
-    // A VPN can exist without the service, so this runs on both paths. Leftovers are logged, not dropped.
+    // A VPN or Web Shield can exist without the service, so both run on both paths. Leftovers are logged, not dropped.
     let clean = || {
         if let Err(e) = crate::vpn::uninstall_cleanup() {
             store::log_event("warning", format!("Uninstalling left the VPN behind: {e}"));
+        }
+        if let Err(e) = crate::web::uninstall_cleanup() {
+            store::log_event("warning", format!("Uninstalling left Web Shield DNS behind: {e}"));
+        }
+        if let Err(e) = crate::amsi::uninstall_cleanup() {
+            store::log_event("warning", format!("Uninstalling left AMSI behind: {e}"));
         }
     };
     if !is_installed() {

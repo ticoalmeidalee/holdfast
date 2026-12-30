@@ -1,7 +1,7 @@
 //! Where Holdfast keeps its files, and crash-safe ways to write them.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,12 +19,27 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Write to a temp file, flush to disk, then rename, so a crash never leaves half a file.
+/// Write to an exclusive temp file (`create_new`), flush to disk, then rename, so a crash never leaves half a file
+/// and a pre-planted temp path can never be truncated or redirected.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     static N: AtomicU32 = AtomicU32::new(0);
-    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let pid = std::process::id();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let mut created = None;
+    for attempt in 0..32u32 {
+        let seq = N.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{pid}-{nanos:09x}-{seq}-{attempt}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "could not create unique temp file"))?;
     let result = (|| {
-        let mut f = File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
