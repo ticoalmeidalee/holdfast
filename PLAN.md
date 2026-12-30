@@ -22,7 +22,7 @@ The Windows desktop build runs on x64 Windows 10 and 11, and [driver/README.md](
 
 ## Stage 2 validation checklist
 
-Use disposable files, a test account and a guest checkpoint. Record Windows build, Holdfast revision, expected and actual results, and the final state for each test. Leave a check open if any part of it was skipped.
+Use disposable files, a test account and a guest checkpoint. Record Windows build, Holdfast revision, expected and actual results, and the final state for each test. Leave a check open if any part of it was skipped. Run `tools/verify-guest.ps1` from an elevated prompt in the guest: it automates the items below, writes an atomic log, and prints the manual remainder (reboots, UAC, checkpoint revert). `-DryRun` inspects the environment without changing anything.
 
 - [ ] **Service.** Install and restart the guest. Check that the service starts, loads its own definitions and handles a marker once while the user guard stands by. Test recovery after interruption and handoff to the user guard when the service stops.
 - [ ] **AMSI.** Register the provider and confirm a real host invokes it with harmless fixtures. Check a benign script, provider load failure and clean unregistration. COM construction alone cannot prove host integration.
