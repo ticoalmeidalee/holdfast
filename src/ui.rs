@@ -67,6 +67,66 @@ struct TaskGuard(Arc<Shared>);
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         *self.0.task.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.refresh_dirty.store(true, Ordering::Release);
+    }
+}
+
+struct RefreshGuard(Arc<Shared>);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.refresh_in_flight.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Default)]
+struct StatusSnapshot {
+    protected: bool,
+    service_installed: bool,
+    service_running: bool,
+    amsi_installed: bool,
+    amsi_status: String,
+    driver_installed: bool,
+    driver_status: String,
+    web_enabled: bool,
+    domain_count: usize,
+    domain_stamp: Option<(u64, std::time::SystemTime)>,
+    vpn: vpn::VpnView,
+    vault_exists: bool,
+    rules: bool,
+    rules_modified: Option<std::time::SystemTime>,
+    clam: bool,
+    items: Vec<quarantine::Item>,
+    events: Vec<store::Event>,
+}
+
+fn collect_status(prev_stamp: Option<(u64, std::time::SystemTime)>, prev_count: usize) -> StatusSnapshot {
+    let stamp = web::path().metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let domain_count = if stamp != prev_stamp {
+        if stamp.is_some() { web::load_domains().len() } else { 0 }
+    } else {
+        prev_count
+    };
+    let rules_path = engine::rules_path();
+    let rules_meta = rules_path.metadata().ok();
+    StatusSnapshot {
+        protected: guard::is_running(),
+        service_installed: service::is_installed(),
+        service_running: service::running(),
+        amsi_installed: amsi::is_installed(),
+        amsi_status: amsi::status(),
+        driver_installed: driver::is_driver_installed(),
+        driver_status: driver::status(),
+        web_enabled: web::is_enabled(),
+        domain_count,
+        domain_stamp: stamp,
+        vpn: vpn::view(),
+        vault_exists: vault::exists(),
+        rules: rules_meta.is_some(),
+        rules_modified: rules_meta.and_then(|m| m.modified().ok()),
+        clam: clam::is_installed(),
+        items: quarantine::list(),
+        events: store::recent_events(200),
     }
 }
 
@@ -82,7 +142,6 @@ fn wipe_str(s: &mut String) {
 }
 
 type StartupSnapshot = (Vec<optimize::StartupItem>, Vec<optimize::DisabledItem>);
-type StartupRows = (Vec<(String, String, &'static str, bool)>, Vec<optimize::DisabledItem>);
 
 #[derive(Default)]
 struct Shared {
@@ -90,6 +149,12 @@ struct Shared {
     task: Mutex<Option<String>>,
     /// Result of the last action: (is an error, text).
     message: Mutex<Option<(bool, String)>>,
+    /// Latest periodic status snapshot computed off the UI thread.
+    status: Mutex<Option<StatusSnapshot>>,
+    /// Prevents overlapping background status refreshes when disk or SCM queries are slow.
+    refresh_in_flight: AtomicBool,
+    /// Signals that state changed and a fresh background refresh should start as soon as possible.
+    refresh_dirty: AtomicBool,
     /// Cached live Web Shield health status (probed off the UI thread).
     web_status: Mutex<Option<(bool, String)>>,
     /// Cached firewall block list refreshed on demand.
@@ -116,7 +181,9 @@ struct App {
     service_installed: bool,
     service_running: bool,
     amsi_installed: bool,
+    amsi_status: String,
     driver_installed: bool,
+    driver_status: String,
     web_enabled: bool,
     domain_count: usize,
     domain_stamp: Option<(u64, std::time::SystemTime)>,
@@ -135,6 +202,7 @@ struct App {
     revealed: HashSet<String>,
     confirm_vault_delete: Option<String>,
     rules: bool,
+    rules_modified: Option<std::time::SystemTime>,
     clam: bool,
     items: Vec<quarantine::Item>,
     events: Vec<store::Event>,
@@ -169,7 +237,14 @@ pub fn run() -> Result<(), String> {
             Ok("activity") => Page::Activity,
             _ => Page::Home,
         };
-        Ok(Box::new(App {
+        Ok(Box::new(App::new(page)))
+    }))
+    .map_err(|e| e.to_string())
+}
+
+impl App {
+    fn new(page: Page) -> Self {
+        Self {
             page,
             filter: ActivityFilter::All,
             shared: Arc::default(),
@@ -179,7 +254,9 @@ pub fn run() -> Result<(), String> {
             service_installed: false,
             service_running: false,
             amsi_installed: false,
+            amsi_status: String::new(),
             driver_installed: false,
+            driver_status: String::new(),
             web_enabled: false,
             domain_count: 0,
             domain_stamp: None,
@@ -198,13 +275,13 @@ pub fn run() -> Result<(), String> {
             revealed: HashSet::new(),
             confirm_vault_delete: None,
             rules: false,
+            rules_modified: None,
             clam: false,
             items: vec![],
             events: vec![],
             confirm_delete: None,
-        }))
-    }))
-    .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn style(ctx: &egui::Context) {
@@ -309,7 +386,12 @@ impl App {
                 Err(e) => (true, e),
             });
         });
+        self.invalidate_status();
+    }
+
+    fn invalidate_status(&mut self) {
         self.checked = None;
+        self.shared.refresh_dirty.store(true, Ordering::Release);
     }
 
     fn start_scan(&mut self, title: &'static str, targets: Vec<PathBuf>, quick: bool, use_cache: bool) {
@@ -356,7 +438,18 @@ impl App {
         self.start("Reading startup programs", move |_| {
             let res: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
             let msg = match &res {
-                Ok((active, disabled)) => Ok(format!("{} active startup item(s), {} switched off by Holdfast", active.len(), disabled.len())),
+                Ok((active, disabled)) => {
+                    let tm_disabled = active.iter().filter(|i| i.disabled_in_task_manager).count();
+                    let enabled = active.len() - tm_disabled;
+                    if tm_disabled > 0 {
+                        Ok(format!(
+                            "{enabled} active startup item(s), {tm_disabled} disabled in Task Manager, {} switched off by Holdfast",
+                            disabled.len()
+                        ))
+                    } else {
+                        Ok(format!("{enabled} active startup item(s), {} switched off by Holdfast", disabled.len()))
+                    }
+                }
                 Err(e) => Err(e.clone()),
             };
             *shared.startup.lock().unwrap() = Some(res);
@@ -364,28 +457,75 @@ impl App {
         });
     }
 
-    fn refresh(&mut self) {
-        if self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-            return;
+    fn apply_snapshot(&mut self, snap: StatusSnapshot) {
+        self.protected = snap.protected;
+        self.service_installed = snap.service_installed;
+        self.service_running = snap.service_running;
+        self.amsi_installed = snap.amsi_installed;
+        self.amsi_status = snap.amsi_status;
+        self.driver_installed = snap.driver_installed;
+        self.driver_status = snap.driver_status;
+        self.web_enabled = snap.web_enabled;
+        self.domain_count = snap.domain_count;
+        self.domain_stamp = snap.domain_stamp;
+        self.vpn = snap.vpn;
+        self.vault_exists = snap.vault_exists;
+        self.rules = snap.rules;
+        self.rules_modified = snap.rules_modified;
+        self.clam = snap.clam;
+        self.items = snap.items;
+        self.events = snap.events;
+    }
+
+    fn drain_status(&mut self) -> bool {
+        let snap = self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(snap) = snap {
+            self.apply_snapshot(snap);
+            true
+        } else {
+            false
         }
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context) {
+        self.refresh_with(Some(ctx.clone()), collect_status);
+    }
+
+    /// Applies any completed background status snapshot and spawns at most one background refresh when due.
+    /// Never blocks the UI thread on disk, registry, SCM, or VPN queries.
+    fn refresh_with<F>(&mut self, ctx: Option<egui::Context>, collect: F) -> bool
+    where
+        F: FnOnce(Option<(u64, std::time::SystemTime)>, usize) -> StatusSnapshot + Send + 'static,
+    {
+        self.drain_status();
+        let dirty = self.shared.refresh_dirty.load(Ordering::Acquire);
+        let due = dirty || self.checked.is_none() || self.checked.is_some_and(|t| t.elapsed() >= Duration::from_secs(1));
+        if !due {
+            return false;
+        }
+        if self
+            .shared
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.shared.refresh_dirty.store(false, Ordering::Release);
         self.checked = Some(Instant::now());
-        self.protected = guard::is_running();
-        self.service_installed = service::is_installed();
-        self.service_running = service::running();
-        self.amsi_installed = amsi::is_installed();
-        self.driver_installed = driver::is_driver_installed();
-        self.web_enabled = web::is_enabled();
-        let stamp = web::path().metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        if stamp != self.domain_stamp {
-            self.domain_stamp = stamp;
-            self.domain_count = if stamp.is_some() { web::load_domains().len() } else { 0 };
-        }
-        self.vpn = vpn::view();
-        self.vault_exists = vault::exists();
-        self.rules = engine::rules_path().exists();
-        self.clam = clam::is_installed();
-        self.items = quarantine::list();
-        self.events = store::recent_events(200);
+        let shared = self.shared.clone();
+        let prev_stamp = self.domain_stamp;
+        let prev_count = self.domain_count;
+        std::thread::spawn(move || {
+            let _guard = RefreshGuard(shared.clone());
+            if let Ok(snap) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || collect(prev_stamp, prev_count))) {
+                *shared.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+            }
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        true
     }
 
     fn home(&mut self, ui: &mut Ui) {
@@ -457,7 +597,7 @@ impl App {
             ui.label(RichText::new("Detection").size(18.0).strong());
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let age = engine::rules_path().metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                    let age = self.rules_modified.and_then(|t| t.elapsed().ok());
                     ui.label(match age {
                         Some(a) => format!("Rules updated {}, {} web/scam domains loaded", ago(store::now() - a.as_secs()), self.domain_count),
                         None => "Rules not downloaded yet".into(),
@@ -513,7 +653,8 @@ impl App {
 
         card(ui, |ui| {
             ui.label(RichText::new("AMSI In-Memory Script Shield").size(18.0).strong());
-            ui.label(RichText::new(amsi::status()).color(if self.amsi_installed { SAFE } else { SOFT }));
+            let amsi_text = if self.amsi_status.is_empty() { "Checking AMSI shield status..." } else { self.amsi_status.as_str() };
+            ui.label(RichText::new(amsi_text).color(if self.amsi_installed { SAFE } else { SOFT }));
             ui.add_enabled_ui(!busy, |ui| {
                 if self.amsi_installed {
                     if ui.button("Remove AMSI shield").clicked() {
@@ -693,7 +834,8 @@ impl App {
 
         card(ui, |ui| {
             ui.label(RichText::new("Stage 3 Kernel Minifilter").size(18.0).strong());
-            ui.label(RichText::new(driver::status()).color(if self.driver_installed { SAFE } else { SOFT }));
+            let driver_text = if self.driver_status.is_empty() { "Checking kernel minifilter status..." } else { self.driver_status.as_str() };
+            ui.label(RichText::new(driver_text).color(if self.driver_installed { SAFE } else { SOFT }));
         });
     }
 
@@ -1074,17 +1216,7 @@ impl App {
                     self.refresh_startup();
                 }
             });
-            let data: Option<Result<StartupRows, String>> = self
-                .shared
-                .startup
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|r| {
-                    r.as_ref()
-                        .map(|(a, d)| (a.iter().map(|i| (i.name.clone(), i.command.clone(), i.source, i.can_toggle)).collect(), d.clone()))
-                        .map_err(Clone::clone)
-                });
+            let data: Option<Result<StartupSnapshot, String>> = self.shared.startup.lock().unwrap().clone();
             match data {
                 None => {
                     ui.label(RichText::new("Press Refresh startup list to inspect sign-in programs.").small().color(SOFT));
@@ -1093,13 +1225,24 @@ impl App {
                     ui.label(RichText::new(e).small().color(ALERT));
                 }
                 Some(Ok((active, disabled))) => {
-                    for (name, command, source, can_toggle) in active {
+                    for item in active {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(!busy && can_toggle, |ui| {
-                                    if can_toggle && ui.button("Disable").clicked() {
-                                        let target = name.clone();
+                                ui.add_enabled_ui(!busy && item.can_toggle, |ui| {
+                                    if item.can_toggle && item.disabled_in_task_manager {
+                                        if ui.button("Re-enable").clicked() {
+                                            let target = item.name.clone();
+                                            let shared = self.shared.clone();
+                                            self.start("Re-enabling startup program", move |_| {
+                                                optimize::enable_user_startup(&target)?;
+                                                let next: Result<_, String> = (|| Ok((optimize::list_startup()?, optimize::list_disabled_startup()?)))();
+                                                *shared.startup.lock().unwrap() = Some(next);
+                                                Ok(format!("Re-enabled {target}."))
+                                            });
+                                        }
+                                    } else if item.can_toggle && ui.button("Disable").clicked() {
+                                        let target = item.name.clone();
                                         let shared = self.shared.clone();
                                         self.start("Switching off startup program", move |_| {
                                             optimize::disable_user_startup(&target)?;
@@ -1110,8 +1253,14 @@ impl App {
                                     }
                                 });
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(format!("{name} ({source})")).strong());
-                                    ui.add(egui::Label::new(RichText::new(&command).small().color(SOFT)).truncate());
+                                    let heading = if item.disabled_in_task_manager {
+                                        format!("{} ({}, disabled in Task Manager)", item.name, item.source)
+                                    } else {
+                                        format!("{} ({})", item.name, item.source)
+                                    };
+                                    let text = RichText::new(heading).strong();
+                                    ui.label(if item.disabled_in_task_manager { text.color(WARN) } else { text });
+                                    ui.add(egui::Label::new(RichText::new(&item.command).small().color(SOFT)).truncate());
                                 });
                             });
                         });
@@ -1229,7 +1378,7 @@ impl App {
         } else {
             (true, failed.join("\n"))
         });
-        self.checked = None;
+        self.invalidate_status();
     }
 
     fn quarantine_page(&mut self, ui: &mut Ui) {
@@ -1269,7 +1418,7 @@ impl App {
                             Ok(s) => (false, s.into()),
                             Err(e) => (true, e.to_string()),
                         });
-                        self.checked = None;
+                        self.invalidate_status();
                     }
                 });
             });
@@ -1322,7 +1471,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.refresh();
+        self.refresh(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(if self.busy() { 150 } else { 1000 }));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(PAPER).inner_margin(Margin::same(24))).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1366,5 +1515,86 @@ impl eframe::App for App {
                 Page::Activity => self.activity(ui),
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn periodic_refresh_runs_off_ui_thread_without_blocking() {
+        let mut app = App::new(Page::Home);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let hash = [1u8; 32];
+        let mut q_item: quarantine::Item = serde_json::from_value(serde_json::json!({
+            "path": r"C:\Temp\bad.bin",
+            "threat": "TestThreat",
+            "sha256": hash,
+            "time": 42
+        }))
+        .unwrap();
+        q_item.id = "q1".into();
+
+        // Spawn a refresh whose collector blocks until the test releases it.
+        // If refresh_with executed synchronously on the UI thread, this call would block instead of returning immediately.
+        let began = Instant::now();
+        let launched = app.refresh_with(None, move |_, _| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            StatusSnapshot {
+                protected: true,
+                vpn: vpn::VpnView { client_installed: true, imported: true, running: true, summary: "Connected".into() },
+                vault_exists: true,
+                events: vec![store::Event { time: 42, kind: "info".into(), text: "background event".into() }],
+                items: vec![q_item],
+                ..Default::default()
+            }
+        });
+        assert!(launched);
+        assert!(began.elapsed() < Duration::from_millis(200), "refresh blocked the UI thread");
+
+        // Wait until the worker is actually inside the blocking collector.
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Overlapping refresh requests while in flight do not block or spawn duplicate workers.
+        app.invalidate_status();
+        let overlap_ran = Arc::new(AtomicBool::new(false));
+        let overlap_flag = overlap_ran.clone();
+        assert!(!app.refresh_with(None, move |_, _| {
+            overlap_flag.store(true, Ordering::SeqCst);
+            StatusSnapshot::default()
+        }));
+        assert!(!overlap_ran.load(Ordering::SeqCst));
+
+        // Release the worker and wait for the snapshot to be applied on the next UI tick.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !app.drain_status() {
+            assert!(Instant::now() < deadline, "background snapshot never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(app.protected);
+        assert!(app.vpn.running);
+        assert_eq!(app.vpn.summary, "Connected");
+        assert!(app.vault_exists);
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].id, "q1");
+        assert_eq!(app.events.len(), 1);
+        assert_eq!(app.events[0].text, "background event");
+    }
+
+    #[test]
+    fn vault_lock_generation_guard_rejects_stale_unlock_results() {
+        let mut app = App::new(Page::Vault);
+        let stale_gen = app.shared.vault.lock().unwrap().generation;
+        app.lock_vault_now();
+        let slot = app.shared.vault.lock().unwrap();
+        assert_ne!(slot.generation, stale_gen);
+        assert!(slot.unlocked.is_none());
     }
 }

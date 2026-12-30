@@ -19,16 +19,23 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Startup};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const APPROVED_RUN32_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+const APPROVED_FOLDER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+/// Standard 12-byte StartupApproved value Windows writes when an item is enabled.
+const APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 /// Holdfast's own entry, written by `guard::turn_on`.
 const OWN_ENTRY: &str = "Holdfast";
 const MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const USAGE: &str = "use holdfast optimize scan, clean or startup [disable <name> | enable <name>]";
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct StartupItem {
     pub name: String,
     pub command: String,
     pub source: &'static str,
     pub can_toggle: bool,
+    pub disabled_in_task_manager: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -45,6 +52,34 @@ struct RunValue {
     exact: bool,
 }
 
+struct ApprovedValue {
+    name: String,
+    bytes: Vec<u8>,
+    /// False when the value is not REG_BINARY or its name cannot be restored losslessly.
+    exact: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct ApprovedBackup {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+struct StartupSource<'a> {
+    hive: HKEY,
+    run_key: &'a str,
+    run_view: u32,
+    approved_hive: HKEY,
+    approved_key: &'a str,
+    approved_view: u32,
+    source: &'static str,
+    user_toggle: bool,
+}
+
+fn is_approved_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|&b| b & 1 == 1)
+}
+
 fn windows_error(code: u32) -> String {
     io::Error::from_raw_os_error(code as i32).to_string()
 }
@@ -54,9 +89,13 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 fn run_values(hive: HKEY, key: &str) -> Result<Vec<RunValue>, String> {
+    run_values_view(hive, key, 0)
+}
+
+fn run_values_view(hive: HKEY, key: &str, view: u32) -> Result<Vec<RunValue>, String> {
     let mut handle = std::ptr::null_mut();
     // SAFETY: the path ends in zero.
-    match unsafe { RegOpenKeyExW(hive, win::wide(key).as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) } {
+    match unsafe { RegOpenKeyExW(hive, win::wide(key).as_ptr(), 0, KEY_QUERY_VALUE | view, &mut handle) } {
         ERROR_SUCCESS => {}
         ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
         e => return Err(windows_error(e)),
@@ -96,24 +135,116 @@ fn run_values(hive: HKEY, key: &str) -> Result<Vec<RunValue>, String> {
     if end == ERROR_NO_MORE_ITEMS { Ok(found) } else { Err(windows_error(end)) }
 }
 
-/// Everything that starts when this user signs in, from the Run keys and the Startup folder.
-pub fn list_startup() -> Result<Vec<StartupItem>, String> {
-    let mut items = Vec::new();
-    for (hive, source) in [(HKEY_CURRENT_USER, "this user"), (HKEY_LOCAL_MACHINE, "all users")] {
-        items.extend(run_values(hive, RUN_KEY)?.into_iter().map(|v| StartupItem {
-            can_toggle: hive == HKEY_CURRENT_USER && v.exact && !same_name(&v.item.name, OWN_ENTRY),
-            name: v.item.name,
-            command: v.item.command,
-            source,
-        }));
+fn approved_values(hive: HKEY, key: &str, view: u32) -> Result<Vec<ApprovedValue>, String> {
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: the path ends in zero.
+    match unsafe { RegOpenKeyExW(hive, win::wide(key).as_ptr(), 0, KEY_QUERY_VALUE | view, &mut handle) } {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+        e => return Err(windows_error(e)),
     }
+    let mut found = Vec::new();
+    let (mut name, mut data) = (vec![0u16; 16384], vec![0u8; 64]);
+    let mut index = 0;
+    let end = loop {
+        let (mut name_len, mut data_len, mut kind) = (name.len() as u32, data.len() as u32, 0);
+        // SAFETY: both buffers are as long as stated, and the handle is open.
+        let status = unsafe {
+            RegEnumValueW(handle, index, name.as_mut_ptr(), &mut name_len, std::ptr::null(), &mut kind, data.as_mut_ptr(), &mut data_len)
+        };
+        match status {
+            ERROR_SUCCESS => {}
+            ERROR_MORE_DATA => {
+                data.resize((data_len as usize).max(data.len() * 2), 0);
+                continue;
+            }
+            e => break e,
+        }
+        index += 1;
+        let name = &name[..name_len as usize];
+        let exact = kind == REG_BINARY && !name.contains(&0) && String::from_utf16(name).is_ok();
+        let bytes = if kind == REG_BINARY { data[..data_len as usize].to_vec() } else { Vec::new() };
+        found.push(ApprovedValue { name: String::from_utf16_lossy(name), bytes, exact });
+    };
+    unsafe { RegCloseKey(handle) };
+    if end == ERROR_NO_MORE_ITEMS { Ok(found) } else { Err(windows_error(end)) }
+}
+
+fn production_sources() -> [StartupSource<'static>; 3] {
+    [
+        StartupSource {
+            hive: HKEY_CURRENT_USER,
+            run_key: RUN_KEY,
+            run_view: 0,
+            approved_hive: HKEY_CURRENT_USER,
+            approved_key: APPROVED_RUN_KEY,
+            approved_view: 0,
+            source: "this user",
+            user_toggle: true,
+        },
+        StartupSource {
+            hive: HKEY_LOCAL_MACHINE,
+            run_key: RUN_KEY,
+            run_view: KEY_WOW64_64KEY,
+            approved_hive: HKEY_LOCAL_MACHINE,
+            approved_key: APPROVED_RUN_KEY,
+            approved_view: KEY_WOW64_64KEY,
+            source: "all users",
+            user_toggle: false,
+        },
+        StartupSource {
+            hive: HKEY_LOCAL_MACHINE,
+            run_key: RUN_KEY,
+            run_view: KEY_WOW64_32KEY,
+            approved_hive: HKEY_LOCAL_MACHINE,
+            approved_key: APPROVED_RUN32_KEY,
+            approved_view: KEY_WOW64_64KEY,
+            source: "all users (32-bit)",
+            user_toggle: false,
+        },
+    ]
+}
+
+fn list_startup_sources(sources: &[StartupSource<'_>]) -> Result<Vec<StartupItem>, String> {
+    let mut items = Vec::new();
+    for src in sources {
+        let approved = approved_values(src.approved_hive, src.approved_key, src.approved_view)?;
+        for v in run_values_view(src.hive, src.run_key, src.run_view)? {
+            let approval = approved.iter().find(|a| same_name(&a.name, &v.item.name));
+            let disabled_in_task_manager = approval.is_some_and(|a| a.exact && is_approved_disabled(&a.bytes));
+            let approval_exact = approval.is_none_or(|a| a.exact);
+            items.push(StartupItem {
+                can_toggle: src.user_toggle && v.exact && approval_exact && !same_name(&v.item.name, OWN_ENTRY),
+                name: v.item.name,
+                command: v.item.command,
+                source: src.source,
+                disabled_in_task_manager,
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// Everything that starts when this user signs in, from the Run keys (64-bit and 32-bit WOW64),
+/// Task Manager's StartupApproved keys, and the Startup folder.
+pub fn list_startup() -> Result<Vec<StartupItem>, String> {
+    let mut items = list_startup_sources(&production_sources())?;
     let folder = win::known_folder(&FOLDERID_Startup).map_err(|e| e.to_string())?;
+    let folder_approved = approved_values(HKEY_CURRENT_USER, APPROVED_FOLDER_KEY, 0)?;
     let files = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
-    items.extend(files.filter(|p| p.file_name().is_some_and(|n| n != "desktop.ini")).map(|p| StartupItem {
-        name: p.file_stem().unwrap_or_default().to_string_lossy().into(),
-        command: p.display().to_string(),
-        source: "Startup folder",
-        can_toggle: false,
+    items.extend(files.filter(|p| p.file_name().is_some_and(|n| n != "desktop.ini")).map(|p| {
+        let file_name = p.file_name().unwrap_or_default().to_string_lossy();
+        let disabled_in_task_manager = folder_approved
+            .iter()
+            .find(|a| same_name(&a.name, &file_name))
+            .is_some_and(|a| a.exact && is_approved_disabled(&a.bytes));
+        StartupItem {
+            name: p.file_stem().unwrap_or_default().to_string_lossy().into(),
+            command: p.display().to_string(),
+            source: "Startup folder",
+            can_toggle: false,
+            disabled_in_task_manager,
+        }
     }));
     Ok(items)
 }
@@ -122,8 +253,20 @@ fn backup_path() -> PathBuf {
     store::data_dir().join("disabled-startup.json")
 }
 
+fn approved_backup_path(backup: &Path) -> PathBuf {
+    backup.with_extension("approved.json")
+}
+
 /// A damaged list is an error, never an empty list that the next save would make permanent.
 fn read_backup(path: &Path) -> Result<Vec<DisabledItem>, String> {
+    match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| format!("{} is damaged: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_approved_backup(path: &Path) -> Result<Vec<ApprovedBackup>, String> {
     match fs::read(path) {
         Ok(json) => serde_json::from_slice(&json).map_err(|e| format!("{} is damaged: {e}", path.display())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -152,6 +295,10 @@ fn write_backup(path: &Path, items: &[DisabledItem]) -> Result<(), String> {
     store::write_atomic(path, &serde_json::to_vec_pretty(items).unwrap()).map_err(|e| e.to_string())
 }
 
+fn write_approved_backup(path: &Path, items: &[ApprovedBackup]) -> Result<(), String> {
+    store::write_atomic(path, &serde_json::to_vec_pretty(items).unwrap()).map_err(|e| e.to_string())
+}
+
 pub fn list_disabled_startup() -> Result<Vec<DisabledItem>, String> {
     list_disabled_in(RUN_KEY, &backup_path())
 }
@@ -165,24 +312,66 @@ fn list_disabled_in(key: &str, backup: &Path) -> Result<Vec<DisabledItem>, Strin
 }
 
 pub fn disable_user_startup(name: &str) -> Result<(), String> {
-    disable_in(RUN_KEY, &backup_path(), name)?;
+    disable_in_with(RUN_KEY, Some(APPROVED_RUN_KEY), &backup_path(), name)?;
     store::log_event("info", format!("Startup program switched off: {name}"));
     Ok(())
 }
 
 pub fn enable_user_startup(name: &str) -> Result<(), String> {
-    enable_in(RUN_KEY, &backup_path(), name)?;
+    enable_in_with(RUN_KEY, Some(APPROVED_RUN_KEY), &backup_path(), name)?;
     store::log_event("info", format!("Startup program switched on: {name}"));
     Ok(())
 }
 
+#[cfg(test)]
 fn disable_in(key: &str, backup: &Path, name: &str) -> Result<(), String> {
+    disable_in_with(key, None, backup, name)
+}
+
+#[cfg(test)]
+fn enable_in(key: &str, backup: &Path, name: &str) -> Result<(), String> {
+    enable_in_with(key, None, backup, name)
+}
+
+fn disable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &str) -> Result<(), String> {
     if same_name(name, OWN_ENTRY) {
         return Err("Holdfast's own protection cannot be switched off here".into());
     }
     let _lock = lock(backup)?;
     let found = run_values(HKEY_CURRENT_USER, key)?.into_iter().find(|v| same_name(&v.item.name, name));
     let RunValue { item, exact } = found.ok_or("no startup program of this user has that name")?;
+    if let Some(approved_key) = approved_key {
+        let approved = approved_values(HKEY_CURRENT_USER, approved_key, 0)?;
+        if let Some(current) = approved.iter().find(|a| same_name(&a.name, &item.name)) {
+            if !current.exact {
+                return Err("this entry's Task Manager state could not be restored exactly, so it was left alone".into());
+            }
+            if is_approved_disabled(&current.bytes) {
+                return Err("this startup program is already disabled in Task Manager".into());
+            }
+        }
+        let ap_path = approved_backup_path(backup);
+        let mut ap_saved = read_approved_backup(&ap_path)?;
+        if let Some(at) = ap_saved.iter().position(|a| same_name(&a.name, &item.name)) {
+            // Undo an earlier Holdfast re-enable of a Task Manager-disabled entry by restoring its exact prior bytes.
+            let orig = ap_saved.remove(at);
+            // SAFETY: both strings end in zero, and the byte length matches the slice.
+            let status = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(approved_key).as_ptr(),
+                    win::wide(&orig.name).as_ptr(),
+                    REG_BINARY,
+                    orig.bytes.as_ptr() as _,
+                    orig.bytes.len() as u32,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(windows_error(status));
+            }
+            return write_approved_backup(&ap_path, &ap_saved);
+        }
+    }
     if !exact {
         return Err("this entry holds text that could not be restored exactly, so it was left alone".into());
     }
@@ -199,38 +388,74 @@ fn disable_in(key: &str, backup: &Path, name: &str) -> Result<(), String> {
     }
 }
 
-fn enable_in(key: &str, backup: &Path, name: &str) -> Result<(), String> {
+fn enable_in_with(key: &str, approved_key: Option<&str>, backup: &Path, name: &str) -> Result<(), String> {
     let _lock = lock(backup)?;
     let mut saved = read_backup(backup)?;
-    let at = saved.iter().position(|i| same_name(&i.name, name)).ok_or("no switched-off startup program has that name")?;
-    let item = saved.remove(at);
-    // The program may have added itself again since, and its newer entry wins. Asked by name, whatever its type,
-    // so only a clear "not there" from Windows leads to a write.
-    // SAFETY: both strings end in zero, and nothing is read back.
-    let current = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER, win::wide(key).as_ptr(), win::wide(&item.name).as_ptr(),
-            RRF_RT_ANY, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
-        )
-    };
-    if current != ERROR_SUCCESS && current != ERROR_FILE_NOT_FOUND {
-        return Err(windows_error(current));
-    }
-    if current == ERROR_FILE_NOT_FOUND {
-        let data = win::wide(&item.command);
-        let kind = if item.expand { REG_EXPAND_SZ } else { REG_SZ };
-        // SAFETY: every string ends in zero, and the size counts the bytes of data.
-        let status = unsafe {
-            RegSetKeyValueW(
+    if let Some(at) = saved.iter().position(|i| same_name(&i.name, name)) {
+        let item = saved.remove(at);
+        // The program may have added itself again since, and its newer entry wins. Asked by name, whatever its type,
+        // so only a clear "not there" from Windows leads to a write.
+        // SAFETY: both strings end in zero, and nothing is read back.
+        let current = unsafe {
+            RegGetValueW(
                 HKEY_CURRENT_USER, win::wide(key).as_ptr(), win::wide(&item.name).as_ptr(),
-                kind, data.as_ptr() as _, size_of_val(&data[..]) as u32,
+                RRF_RT_ANY, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
             )
         };
-        if status != ERROR_SUCCESS {
-            return Err(windows_error(status));
+        if current != ERROR_SUCCESS && current != ERROR_FILE_NOT_FOUND {
+            return Err(windows_error(current));
+        }
+        if current == ERROR_FILE_NOT_FOUND {
+            let data = win::wide(&item.command);
+            let kind = if item.expand { REG_EXPAND_SZ } else { REG_SZ };
+            // SAFETY: every string ends in zero, and the size counts the bytes of data.
+            let status = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER, win::wide(key).as_ptr(), win::wide(&item.name).as_ptr(),
+                    kind, data.as_ptr() as _, size_of_val(&data[..]) as u32,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(windows_error(status));
+            }
+        }
+        return write_backup(backup, &saved);
+    }
+
+    if let Some(approved_key) = approved_key {
+        let run_exists = run_values(HKEY_CURRENT_USER, key)?.into_iter().any(|v| same_name(&v.item.name, name));
+        if run_exists
+            && let Some(current) = approved_values(HKEY_CURRENT_USER, approved_key, 0)?
+                .into_iter()
+                .find(|a| same_name(&a.name, name))
+        {
+            if !current.exact {
+                return Err("this entry's Task Manager state could not be restored exactly, so it was left alone".into());
+            }
+            if is_approved_disabled(&current.bytes) {
+                let ap_path = approved_backup_path(backup);
+                let mut ap_saved = read_approved_backup(&ap_path)?;
+                ap_saved.retain(|a| !same_name(&a.name, &current.name));
+                ap_saved.push(ApprovedBackup { name: current.name.clone(), bytes: current.bytes });
+                // Saved first: a crash in between leaves the Task Manager state untouched, never lost.
+                write_approved_backup(&ap_path, &ap_saved)?;
+                // SAFETY: both strings end in zero, and APPROVED_ENABLED is 12 initialized bytes.
+                let status = unsafe {
+                    RegSetKeyValueW(
+                        HKEY_CURRENT_USER,
+                        win::wide(approved_key).as_ptr(),
+                        win::wide(&current.name).as_ptr(),
+                        REG_BINARY,
+                        APPROVED_ENABLED.as_ptr() as _,
+                        APPROVED_ENABLED.len() as u32,
+                    )
+                };
+                return if status == ERROR_SUCCESS { Ok(()) } else { Err(windows_error(status)) };
+            }
         }
     }
-    write_backup(backup, &saved)
+
+    Err("no switched-off startup program has that name".into())
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -358,7 +583,14 @@ pub fn command(args: &[String]) -> Result<String, String> {
         ["clean"] => Ok(format!("Removed {}.", describe(&clean_junk()?))),
         ["startup"] => {
             let on = list_startup()?.into_iter().map(|i| {
-                format!("{}  {}  ({}{})", i.name, i.command, i.source, if i.can_toggle { "" } else { ", cannot be changed here" })
+                let mut notes = vec![i.source];
+                if i.disabled_in_task_manager {
+                    notes.push("disabled in Task Manager");
+                }
+                if !i.can_toggle {
+                    notes.push("cannot be changed here");
+                }
+                format!("{}  {}  ({})", i.name, i.command, notes.join(", "))
             });
             let off = list_disabled_startup()?.into_iter().map(|i| format!("{}  {}  (switched off)", i.name, i.command));
             Ok(on.chain(off).collect::<Vec<_>>().join("\n"))
@@ -527,6 +759,161 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"damaged");
         // SAFETY: the path ends in zero.
         assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&key).as_ptr()) }, ERROR_SUCCESS);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn task_manager_disabled_and_wow64_startup_entries_are_found_and_reversible() {
+        let root = temp("startup-approved");
+        let backup = root.join("disabled.json");
+        let base = format!(r"Software\HoldfastTestApproved-{}", std::process::id());
+        let user_run = format!(r"{base}\UserRun");
+        let user_approved = format!(r"{base}\UserApproved");
+        let machine64_run = format!(r"{base}\Machine64Run");
+        let machine64_approved = format!(r"{base}\Machine64Approved");
+        let machine32_run = format!(r"{base}\Machine32Run");
+        let machine32_approved = format!(r"{base}\Machine32Approved");
+
+        let set_str = |key: &str, name: &str, val: &str| {
+            let data = win::wide(val);
+            // SAFETY: strings end in zero and byte size matches the wide buffer.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_SZ,
+                    data.as_ptr() as _,
+                    size_of_val(&data[..]) as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+        let set_bin = |key: &str, name: &str, bytes: &[u8]| {
+            // SAFETY: strings end in zero and byte length matches slice.
+            let st = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    win::wide(key).as_ptr(),
+                    win::wide(name).as_ptr(),
+                    REG_BINARY,
+                    bytes.as_ptr() as _,
+                    bytes.len() as u32,
+                )
+            };
+            assert_eq!(st, ERROR_SUCCESS);
+        };
+
+        // SAFETY: clears any leftover isolated test tree.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) };
+
+        // 1. Verify production source table includes both 64-bit and 32-bit WOW64 all-users views and machine StartupApproved keys.
+        let prod = production_sources();
+        assert!(prod.iter().any(|s| s.hive == HKEY_LOCAL_MACHINE && s.run_view == KEY_WOW64_64KEY && s.approved_key == APPROVED_RUN_KEY));
+        assert!(prod.iter().any(|s| s.hive == HKEY_LOCAL_MACHINE && s.run_view == KEY_WOW64_32KEY && s.approved_key == APPROVED_RUN32_KEY));
+        // Read-only query against real HKLM 32-bit WOW64 Run view must succeed without admin rights.
+        assert!(run_values_view(HKEY_LOCAL_MACHINE, RUN_KEY, KEY_WOW64_32KEY).is_ok());
+
+        // 2. Populate isolated per-user, 64-bit machine, and 32-bit machine Run + StartupApproved keys.
+        let tm_disabled_user: [u8; 12] = [0x03, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let tm_disabled_m64: [u8; 12] = [0x07, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04];
+        let tm_disabled_m32: [u8; 12] = [0x03, 0, 0, 0, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let tm_enabled: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        set_str(&user_run, "Updater", r"C:\Apps\Updater.exe");
+        set_bin(&user_approved, "Updater", &tm_disabled_user);
+        set_str(&user_run, "Helper", r"C:\Apps\Helper.exe");
+        set_bin(&user_approved, "Helper", &tm_enabled);
+        set_str(&machine64_run, "SysTool", r"C:\Program Files\SysTool.exe");
+        set_bin(&machine64_approved, "SysTool", &tm_disabled_m64);
+        set_str(&machine32_run, "Legacy32", r"C:\Program Files (x86)\Legacy32.exe");
+        set_bin(&machine32_approved, "Legacy32", &tm_disabled_m32);
+
+        let sources = [
+            StartupSource {
+                hive: HKEY_CURRENT_USER,
+                run_key: &user_run,
+                run_view: 0,
+                approved_hive: HKEY_CURRENT_USER,
+                approved_key: &user_approved,
+                approved_view: 0,
+                source: "this user",
+                user_toggle: true,
+            },
+            StartupSource {
+                hive: HKEY_CURRENT_USER,
+                run_key: &machine64_run,
+                run_view: 0,
+                approved_hive: HKEY_CURRENT_USER,
+                approved_key: &machine64_approved,
+                approved_view: 0,
+                source: "all users",
+                user_toggle: false,
+            },
+            StartupSource {
+                hive: HKEY_CURRENT_USER,
+                run_key: &machine32_run,
+                run_view: 0,
+                approved_hive: HKEY_CURRENT_USER,
+                approved_key: &machine32_approved,
+                approved_view: 0,
+                source: "all users (32-bit)",
+                user_toggle: false,
+            },
+        ];
+
+        let listed = list_startup_sources(&sources).unwrap();
+        assert_eq!(listed.len(), 4);
+        let find = |n: &str| listed.iter().find(|i| i.name == n).unwrap().clone();
+        assert!(find("Updater").disabled_in_task_manager && find("Updater").can_toggle);
+        assert!(!find("Helper").disabled_in_task_manager && find("Helper").can_toggle);
+        assert!(find("SysTool").disabled_in_task_manager && !find("SysTool").can_toggle);
+        assert_eq!(find("Legacy32").source, "all users (32-bit)");
+        assert!(find("Legacy32").disabled_in_task_manager && !find("Legacy32").can_toggle);
+
+        // 3. Disabling an entry already disabled in Task Manager is refused without touching Run or StartupApproved.
+        assert!(disable_in_with(&user_run, Some(&user_approved), &backup, "Updater").is_err());
+
+        // 4. Re-enabling the Task Manager-disabled entry flips StartupApproved to enabled while preserving Run.
+        enable_in_with(&user_run, Some(&user_approved), &backup, "updater").unwrap();
+        let after_enable = list_startup_sources(&sources).unwrap();
+        assert!(!after_enable.iter().find(|i| i.name == "Updater").unwrap().disabled_in_task_manager);
+        let cur_bytes = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(cur_bytes, APPROVED_ENABLED);
+
+        // 5. Reversing (disabling again) restores the exact prior StartupApproved bytes (timestamp included) and leaves Run intact.
+        disable_in_with(&user_run, Some(&user_approved), &backup, "Updater").unwrap();
+        let after_restore = list_startup_sources(&sources).unwrap();
+        let restored = after_restore.iter().find(|i| i.name == "Updater").unwrap();
+        assert!(restored.disabled_in_task_manager);
+        assert_eq!(restored.command, r"C:\Apps\Updater.exe");
+        let restored_bytes = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(restored_bytes, tm_disabled_user);
+        assert!(read_approved_backup(&approved_backup_path(&backup)).unwrap().is_empty());
+
+        // 6. Damaged approved backup refuses mutation without altering the registry.
+        fs::write(approved_backup_path(&backup), "corrupt").unwrap();
+        assert!(enable_in_with(&user_run, Some(&user_approved), &backup, "Updater").is_err());
+        let still_bytes = approved_values(HKEY_CURRENT_USER, &user_approved, 0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == "Updater")
+            .unwrap()
+            .bytes;
+        assert_eq!(still_bytes, tm_disabled_user);
+
+        // SAFETY: cleans up only the isolated test tree.
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, win::wide(&base).as_ptr()) }, ERROR_SUCCESS);
         fs::remove_dir_all(&root).unwrap();
     }
 }

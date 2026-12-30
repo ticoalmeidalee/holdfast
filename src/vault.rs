@@ -2,11 +2,15 @@
 use crate::store;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Cryptography::*;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, FileNameInfo, GetFileInformationByHandleEx, GetFileType,
+};
 use windows_sys::Win32::System::Console::*;
 
 /// The version digit also stands for the iteration count, so a tampered file cannot choose a weaker or endless one.
@@ -359,18 +363,94 @@ fn master() -> Result<Secret, String> {
     }
 }
 
+#[derive(Debug)]
+enum ConsoleReadError {
+    NoConsole,
+    Input(io::Error),
+}
+
+struct ConsoleModeGuard {
+    handle: HANDLE,
+    prev: u32,
+}
+
+impl Drop for ConsoleModeGuard {
+    fn drop(&mut self) {
+        // SAFETY: handle stays open for the lifetime of this guard.
+        unsafe { SetConsoleMode(self.handle, self.prev) };
+    }
+}
+
+/// Recognizes MSYS2 / Git Bash / Cygwin mintty PTY pipes while rejecting ordinary shell pipes
+/// (such as `echo pass | holdfast`), which do not have `-pty<n>-from-master`.
+fn is_mintty_pty_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let has_prefix = lower.contains("msys-") || lower.contains("cygwin-");
+    let Some(after_pty) = lower.split("-pty").nth(1) else { return false };
+    let rest = after_pty.trim_start_matches(|c: char| c.is_ascii_digit());
+    has_prefix && rest.len() < after_pty.len() && rest.starts_with("-from-master")
+}
+
+fn pipe_name(handle: HANDLE) -> Option<String> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: handle is a valid non-null OS handle (standard input).
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return None;
+    }
+    // u32 alignment satisfies FILE_NAME_INFO { FileNameLength: u32, FileName: [u16; ..] }.
+    let mut buf = [0u32; 256];
+    // SAFETY: buf is properly aligned and its byte length matches the passed size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileNameInfo, buf.as_mut_ptr() as _, size_of_val(&buf) as u32)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let byte_len = buf[0] as usize;
+    let max_bytes = size_of_val(&buf) - size_of::<u32>();
+    if byte_len == 0 || byte_len > max_bytes || byte_len & 1 != 0 {
+        return None;
+    }
+    // SAFETY: buf[1..] is initialized memory within buf, containing byte_len/2 UTF-16 code units.
+    let units = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1) as *const u16, byte_len / 2) };
+    Some(String::from_utf16_lossy(units))
+}
+
 fn at_keyboard() -> bool {
     let input = io::stdin();
-    input.as_raw_handle().is_null() || input.is_terminal()
+    let handle = input.as_raw_handle();
+    handle.is_null()
+        || handle == INVALID_HANDLE_VALUE
+        || input.is_terminal()
+        || pipe_name(handle).is_some_and(|name| is_mintty_pty_name(&name))
 }
 
 /// One line, typed by the user or read from whatever is piped in.
 fn ask(text: &str) -> Result<Secret, String> {
-    if at_keyboard() {
-        return prompt(text).map_err(|e| format!("could not ask for the passphrase: {e}"));
+    ask_with(at_keyboard(), prompt, || read_plain_line(&mut io::stdin().lock()), text)
+}
+
+fn ask_with(
+    interactive: bool,
+    console_read: impl FnOnce(&str) -> Result<Secret, ConsoleReadError>,
+    fallback: impl FnOnce() -> Result<Secret, String>,
+    text: &str,
+) -> Result<Secret, String> {
+    if interactive {
+        match console_read(text) {
+            Ok(secret) => return Ok(secret),
+            Err(ConsoleReadError::NoConsole) => return fallback(),
+            Err(ConsoleReadError::Input(e)) => return Err(format!("could not ask for the passphrase: {e}")),
+        }
     }
+    fallback()
+}
+
+fn read_plain_line(reader: &mut impl BufRead) -> Result<Secret, String> {
     let mut line = String::new();
-    let read = io::stdin().read_line(&mut line);
+    let read = reader.read_line(&mut line);
     let mut line = Secret(line.into_bytes());
     // Not the same as an empty line, which asks for a generated password.
     if read.map_err(|e| e.to_string())? == 0 {
@@ -382,37 +462,88 @@ fn ask(text: &str) -> Result<Secret, String> {
     Ok(line)
 }
 
-/// Asks in a window of its own. Terminals do not wait for a windowed .exe, so in theirs the shell would
-/// take part of what is typed, show it and keep it in its history.
-fn prompt(text: &str) -> io::Result<Secret> {
-    let check = |ok| if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
-    unsafe { FreeConsole() };
-    let answer = check(unsafe { AllocConsole() }).and_then(|_| {
-        let open = |name| OpenOptions::new().read(true).write(true).open(name);
-        let (input, mut output) = (open("CONIN$")?, open("CONOUT$")?);
-        let (mut typed, mut len) = ([0u16; 1024], 0);
-        // SAFETY: the handle is open, and the buffer is as long as stated.
-        let read = unsafe {
-            // Without the echo flag, so nothing typed is shown.
-            check(SetConsoleMode(input.as_raw_handle(), ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT))?;
-            output.write_all(text.as_bytes())?;
-            check(ReadConsoleW(input.as_raw_handle(), typed.as_mut_ptr() as _, typed.len() as u32, &mut len, std::ptr::null()))
-        };
-        let line = String::from_utf16(&typed[..len as usize]).map(|s| Secret(s.into_bytes()));
-        // SAFETY: the same array, seen as bytes.
-        wipe(unsafe { std::slice::from_raw_parts_mut(typed.as_mut_ptr() as *mut u8, size_of_val(&typed)) });
-        read?;
-        let mut line = line.map_err(io::Error::other)?;
-        if !line.0.ends_with(b"\r\n") {
-            return Err(io::Error::other("nothing usable was typed"));
-        }
-        line.0.truncate(line.0.len() - 2);
-        Ok(line)
+fn read_console_line(input: HANDLE, mut output: impl Write, text: &str) -> Result<Secret, ConsoleReadError> {
+    let mut prev_mode = 0u32;
+    // SAFETY: GetConsoleMode validates that input is a real console handle.
+    if unsafe { GetConsoleMode(input, &mut prev_mode) } == 0 {
+        return Err(ConsoleReadError::NoConsole);
+    }
+    let mode = (prev_mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
+    // SAFETY: input is verified to be a console input handle.
+    if unsafe { SetConsoleMode(input, mode) } == 0 {
+        return Err(ConsoleReadError::NoConsole);
+    }
+    let _restore_mode = ConsoleModeGuard { handle: input, prev: prev_mode };
+
+    output.write_all(text.as_bytes()).map_err(ConsoleReadError::Input)?;
+    output.flush().map_err(ConsoleReadError::Input)?;
+
+    let (mut typed, mut len) = ([0u16; 1024], 0u32);
+    // SAFETY: input is open and typed has room for 1024 UTF-16 code units.
+    let ok = unsafe { ReadConsoleW(input, typed.as_mut_ptr() as _, typed.len() as u32, &mut len, std::ptr::null()) };
+    let err = (ok == 0).then(io::Error::last_os_error);
+    let line = String::from_utf16(&typed[..len as usize]).map(|s| Secret(s.into_bytes()));
+    // SAFETY: typed is local initialized memory seen as bytes for volatile zeroing.
+    wipe(unsafe { std::slice::from_raw_parts_mut(typed.as_mut_ptr() as *mut u8, size_of_val(&typed)) });
+    let _ = output.write_all(b"\r\n");
+    let _ = output.flush();
+    if let Some(e) = err {
+        return Err(ConsoleReadError::Input(e));
+    }
+    let mut line = line.map_err(|e| ConsoleReadError::Input(io::Error::other(e)))?;
+    if !line.0.ends_with(b"\r\n") && !line.0.ends_with(b"\n") {
+        return Err(ConsoleReadError::Input(io::Error::other("nothing usable was typed")));
+    }
+    while line.0.last().is_some_and(|b| b"\r\n".contains(b)) {
+        line.0.pop();
+    }
+    Ok(line)
+}
+
+/// Asks in a console window of its own with echo turned off.
+/// Windowed `.exe` processes are not waited on by cmd/PowerShell, and Git Bash's mintty exposes stdin as
+/// a PTY pipe that echoes keystrokes if read plainly; using a dedicated console hides input in all of them
+/// while saving and restoring non-console standard handles (such as mintty's output pipes).
+fn prompt(text: &str) -> Result<Secret, ConsoleReadError> {
+    let std_ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let saved: [(u32, HANDLE, u32); 3] = std_ids.map(|id| {
+        // SAFETY: querying standard handles is always safe.
+        let h = unsafe { GetStdHandle(id) };
+        let ty = if h.is_null() || h == INVALID_HANDLE_VALUE { 0 } else { unsafe { GetFileType(h) } };
+        (id, h, ty)
     });
-    // Back to the terminal that started Holdfast, for the result.
-    unsafe {
-        FreeConsole();
-        AttachConsole(ATTACH_PARENT_PROCESS);
+
+    // SAFETY: FreeConsole and AllocConsole manage this process's console attachment.
+    unsafe { FreeConsole() };
+    let allocated = unsafe { AllocConsole() } != 0;
+    let mut answer = if allocated {
+        let open = |name| OpenOptions::new().read(true).write(true).open(name);
+        match (open("CONIN$"), open("CONOUT$")) {
+            (Ok(input), Ok(output)) => read_console_line(input.as_raw_handle(), output, text),
+            (Err(_), _) | (_, Err(_)) => Err(ConsoleReadError::NoConsole),
+        }
+    } else {
+        Err(ConsoleReadError::NoConsole)
+    };
+
+    // Back to the parent console (if any), restoring redirected/mintty pipe handles that AllocConsole overwrote.
+    let reattached = unsafe {
+        if allocated {
+            FreeConsole();
+        }
+        let ok = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+        for (id, h, ty) in saved {
+            let preserve = ty == FILE_TYPE_PIPE || ty == FILE_TYPE_DISK || !ok;
+            if preserve && !h.is_null() && h != INVALID_HANDLE_VALUE {
+                SetStdHandle(id, h);
+            }
+        }
+        ok
+    };
+
+    // If a dedicated console could not be allocated (e.g. headless ConPTY), still try hiding on an attached console.
+    if matches!(answer, Err(ConsoleReadError::NoConsole)) && reattached && io::stdin().is_terminal() {
+        answer = read_console_line(io::stdin().as_raw_handle(), io::stderr(), text);
     }
     answer
 }
@@ -559,5 +690,74 @@ mod tests {
         save_at(&file, MASTER, &dup, FAST).unwrap();
         assert!(delete_entry_at(&file, MASTER, "dup", FAST).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mintty_pty_pipes_are_recognized_without_catching_ordinary_pipes() {
+        assert!(is_mintty_pty_name(r"\msys-1888ae32e00d56aa-pty0-from-master"));
+        assert!(is_mintty_pty_name(r"\cygwin-e022582115c10879-pty12-from-master"));
+        assert!(is_mintty_pty_name(r"\Device\NamedPipe\MSYS-abcd-PTY3-from-master"));
+        assert!(!is_mintty_pty_name(r"\msys-1888ae32e00d56aa-1234-pipe-0x1"));
+        assert!(!is_mintty_pty_name(r"\Win32Pipes.00001234.00000001"));
+        assert!(!is_mintty_pty_name(r"\msys-1888ae32e00d56aa-pty-from-master"));
+        assert!(!is_mintty_pty_name(""));
+    }
+
+    #[test]
+    fn hidden_console_read_falls_back_only_when_no_console_is_attached() {
+        // 1. Interactive console success uses hidden reader and never calls plain fallback.
+        let mut fallback_called = false;
+        let got = ask_with(
+            true,
+            |_| Ok(Secret(b"hidden-pass".to_vec())),
+            || {
+                fallback_called = true;
+                read_plain_line(&mut io::Cursor::new(b"plain-pass\r\n"))
+            },
+            "Master: ",
+        )
+        .unwrap();
+        assert_eq!(got.text().unwrap(), "hidden-pass");
+        assert!(!fallback_called);
+
+        // 2. Interactive with no console attached falls back to plain line read.
+        let got = ask_with(
+            true,
+            |_| Err(ConsoleReadError::NoConsole),
+            || read_plain_line(&mut io::Cursor::new(b"fallback-pass\r\n")),
+            "Master: ",
+        )
+        .unwrap();
+        assert_eq!(got.text().unwrap(), "fallback-pass");
+
+        // 3. Interactive console input failure does not silently fall back to echoing plain read.
+        let err = ask_with(
+            true,
+            |_| Err(ConsoleReadError::Input(io::Error::other("aborted"))),
+            || read_plain_line(&mut io::Cursor::new(b"should-not-read\n")),
+            "Master: ",
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("aborted"));
+
+        // 4. Non-interactive piped input skips console path and trims line endings; EOF is an error.
+        let piped = ask_with(
+            false,
+            |_| panic!("console read must not run for piped stdin"),
+            || read_plain_line(&mut io::Cursor::new(b"piped-pass\n")),
+            "Master: ",
+        )
+        .unwrap();
+        assert_eq!(piped.text().unwrap(), "piped-pass");
+        assert!(read_plain_line(&mut io::Cursor::new(b"")).is_err());
+
+        // 5. read_console_line reports NoConsole on a non-console OS file handle (cannot drive ReadConsoleW without a real console).
+        let probe = std::env::temp_dir().join(format!("hf-console-probe-{}.tmp", std::process::id()));
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&probe).unwrap();
+        let mut sink = Vec::new();
+        assert!(matches!(read_console_line(f.as_raw_handle(), &mut sink, "Pass: "), Err(ConsoleReadError::NoConsole)));
+        drop(f);
+        let _ = fs::remove_file(&probe);
     }
 }
