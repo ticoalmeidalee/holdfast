@@ -117,19 +117,72 @@ pub fn named(host: &str, command: &str) -> BTreeSet<PathBuf> {
     mentioned.chain(running(host, command)).collect()
 }
 
-/// The command line without its passwords and keys, for the activity log.
-/// shortcut: a secret is known by the word before it, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) stays.
-/// Leave command lines out of the log if that matters.
+/// The command line without its passwords, keys and bare secret-like tokens, for the activity log.
 pub fn redact(command: &str) -> String {
-    // Encoded text can be read back by anyone, so it goes too when there is a secret in it.
-    let is_base64 = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
-    let hides_secret = |word: &str| word.len() >= 16 && decode(word).is_some_and(|t| redact(&t) != t);
-    let decoded = command.split_inclusive(|c| !is_base64(c)).map(|part| {
-        let word = part.trim_end_matches(|c| !is_base64(c));
-        if hides_secret(word) { format!("{REDACTED}{}", &part[word.len()..]) } else { part.into() }
-    });
-    let text: Vec<char> = decoded.collect::<String>().chars().collect();
+    let mut out = redact_inner(command, 0);
+    if out.chars().count() > MAX_REDACTED_CHARS {
+        let cutoff = out.char_indices().nth(MAX_REDACTED_CHARS).map_or(out.len(), |(i, _)| i);
+        out.truncate(cutoff);
+    }
+    out
+}
 
+const REDACTED: &str = "[redacted]";
+const MAX_REDACTED_CHARS: usize = 32_768;
+const MAX_REDACT_DEPTH: usize = 4;
+
+fn redact_inner(command: &str, depth: usize) -> String {
+    let decoded = redact_encoded(command, depth);
+    let keyed = redact_after_keywords(&decoded);
+    redact_bare_tokens(&keyed)
+}
+
+/// Encoded text can be read back by anyone, so it goes too when there is a secret in it.
+fn redact_encoded(command: &str, depth: usize) -> String {
+    if depth >= MAX_REDACT_DEPTH {
+        return command.to_string();
+    }
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_b64(bytes[i]) {
+            let Some(ch) = command[i..].chars().next() else { break };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_b64(bytes[i]) {
+            i += 1;
+        }
+        let core_end = i;
+        // Include up to 2 trailing '=' padding chars only when they end the token (not in `key=val`).
+        let mut pad_end = core_end;
+        while pad_end < bytes.len() && pad_end - core_end < 2 && bytes[pad_end] == b'=' {
+            pad_end += 1;
+        }
+        let end = if pad_end > core_end && !bytes.get(pad_end).is_some_and(|&b| is_b64(b) || b == b'=') {
+            pad_end
+        } else {
+            core_end
+        };
+        i = end;
+        let word = &command[start..end];
+        let hides_secret =
+            word.len() >= 16 && decode(word).is_some_and(|t| redact_inner(&t, depth + 1) != t);
+        if hides_secret {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn redact_after_keywords(command: &str) -> String {
+    let text: Vec<char> = command.chars().collect();
     // Moves past every character that fits, starting at `i`.
     let skip = |mut i: usize, fits: &dyn Fn(char) -> bool| {
         while text.get(i).is_some_and(|&c| fits(c)) {
@@ -137,7 +190,7 @@ pub fn redact(command: &str) -> String {
         }
         i
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(command.len());
     let mut at = 0;
     while at < text.len() {
         let name = at;
@@ -149,7 +202,13 @@ pub fn redact(command: &str) -> String {
         }
         let word: String = text[name..at].iter().collect();
         out.push_str(&word);
-        let mut expects_value = names_secret(&word);
+        // Slash-prefixed short flags (`/p:val`, `/k:val`, `/t:val`) only match with `:` or `=` so `cmd /k` stays intact.
+        let slash_short = matches!(word.to_ascii_lowercase().as_str(), "p" | "k" | "t")
+            && name >= 1
+            && text[name - 1] == '/'
+            && (name == 1 || text[name - 2].is_whitespace() || "\"'(".contains(text[name - 2]))
+            && matches!(text.get(at), Some(':' | '='));
+        let mut expects_value = names_secret(&word) || slash_short;
         while expects_value {
             // The name itself may be quoted, as in "password": "x" or ["password"] = "x".
             let closed = skip(at, &|c| "\\\"'])".contains(c));
@@ -159,7 +218,7 @@ pub fn redact(command: &str) -> String {
             }
             let escaped = text[start] == '\\' && matches!(text.get(start + 1), Some('"' | '\''));
             start += escaped as usize;
-            let mut quote = Some(text[start]).filter(|c| "\"'".contains(*c));
+            let mut quote = text.get(start).copied().filter(|c| "\"'".contains(*c));
             start += quote.is_some() as usize;
             // In "--password=a b" the quote opens before the name.
             if quote.is_none() && closed == at && !text[closed..start].iter().any(|c| c.is_whitespace()) {
@@ -168,9 +227,10 @@ pub fn redact(command: &str) -> String {
             }
             let mut end = start;
             while end < text.len() {
+                let prev_backslash = end.checked_sub(1).and_then(|i| text.get(i)) == Some(&'\\');
                 match quote {
                     None if text[end].is_whitespace() => break,
-                    Some(q) if text[end] == q && (text[end - 1] == '\\') == escaped => {
+                    Some(q) if text[end] == q && prev_backslash == escaped => {
                         if text.get(end + 1) != Some(&q) {
                             break;
                         }
@@ -181,7 +241,9 @@ pub fn redact(command: &str) -> String {
                 end += 1;
             }
             // The backslash belongs to the closing quote.
-            end -= (escaped && end < text.len()) as usize;
+            if escaped && end < text.len() {
+                end = end.saturating_sub(1).max(start);
+            }
             out.extend(&text[at..start]);
             out.push_str(REDACTED);
             let value: String = text[start..end].iter().collect();
@@ -193,14 +255,247 @@ pub fn redact(command: &str) -> String {
     out
 }
 
-const REDACTED: &str = "[redacted]";
-
 fn names_secret(word: &str) -> bool {
-    const PARTS: &[&str] =
-        &["passw", "passphrase", "pwd", "secret", "token", "key", "credential", "securestring", "bearer"];
-    let word = word.to_lowercase();
-    // "pass" only as a whole word, because of -ExecutionPolicy Bypass.
-    word.trim_start_matches('-') == "pass" || PARTS.iter().any(|p| word.contains(p))
+    const PARTS: &[&str] = &[
+        "passw",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "key",
+        "credential",
+        "securestring",
+        "bearer",
+        "authorization",
+    ];
+    const EXACT: &[&str] = &["pass", "pw"];
+    const FLAGS: &[&str] = &["-p", "-k", "-t", "-auth", "--auth"];
+    let lower = word.to_lowercase();
+    // "pass" and "pw" only as whole words, because of `-ExecutionPolicy Bypass` and `pwsh`.
+    // Single-letter aliases only as dash flags so ordinary letters and `cmd /k` stay intact.
+    let bare = lower.trim_start_matches('-');
+    FLAGS.contains(&lower.as_str())
+        || EXACT.contains(&bare)
+        || PARTS.iter().any(|p| lower.contains(p))
+}
+
+fn redact_bare_tokens(text: &str) -> String {
+    let is_sep = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')');
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut token_index = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let sep_len = rest
+            .char_indices()
+            .find(|(_, c)| !is_sep(*c))
+            .map_or(rest.len(), |(idx, _)| idx);
+        if sep_len > 0 {
+            out.push_str(&rest[..sep_len]);
+            i += sep_len;
+            continue;
+        }
+        let tok_len = rest
+            .char_indices()
+            .find(|(_, c)| is_sep(*c))
+            .map_or(rest.len(), |(idx, _)| idx);
+        let token = &rest[..tok_len];
+        // Leave the executable name at position 0 intact when arguments follow it.
+        let is_program = token_index == 0 && i + tok_len < text.len();
+        if is_program {
+            out.push_str(token);
+        } else {
+            redact_bare_token(token, &mut out);
+        }
+        token_index += 1;
+        i += tok_len;
+    }
+    out
+}
+
+fn redact_bare_token(token: &str, out: &mut String) {
+    if token.contains(REDACTED) {
+        out.push_str(token);
+        return;
+    }
+    let (prefix, core, suffix) = peel_wrappers(token);
+    out.push_str(prefix);
+    if let Some((left, sep, right)) = split_assignment(core) {
+        out.push_str(left);
+        out.push(sep);
+        let (rp, rcore, rs) = peel_wrappers(right);
+        out.push_str(rp);
+        if looks_like_secret(rcore) {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(rcore);
+        }
+        out.push_str(rs);
+    } else if looks_like_secret(core) {
+        out.push_str(REDACTED);
+    } else {
+        out.push_str(core);
+    }
+    out.push_str(suffix);
+}
+
+fn peel_wrappers(s: &str) -> (&str, &str, &str) {
+    let mut start = 0;
+    let mut end = s.len();
+    loop {
+        let rem = &s[start..end];
+        if rem.starts_with("\\\"") || rem.starts_with("\\'") {
+            start += 2;
+        } else if let Some(ch) = rem.chars().next().filter(|c| "\"'".contains(*c)) {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    loop {
+        let rem = &s[start..end];
+        if rem.ends_with("\\\"") || rem.ends_with("\\'") {
+            end -= 2;
+        } else if let Some(ch) = rem.chars().next_back().filter(|c| "\"'".contains(*c)) {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&s[..start], &s[start..end], &s[end..])
+}
+
+fn split_assignment(core: &str) -> Option<(&str, char, &str)> {
+    if let Some((left, right)) = core.split_once('=')
+        && !left.is_empty()
+        && !right.is_empty()
+        && !right.bytes().all(|b| b == b'=')
+        && left.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'$' | b'.'))
+    {
+        return Some((left, '=', right));
+    }
+    if core.starts_with(['-', '/'])
+        && let Some((left, right)) = core.split_once(':')
+        && left.len() >= 2
+        && !right.is_empty()
+        && !right.starts_with("//")
+        && left[1..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Some((left, ':', right));
+    }
+    None
+}
+
+fn looks_like_secret(token: &str) -> bool {
+    const MIN_LEN: usize = 6;
+    if token.len() < MIN_LEN || token == REDACTED {
+        return false;
+    }
+    // Keep flags, paths, URLs, PowerShell variables, env vars, .NET static calls and known hosts intact.
+    if token.starts_with(['-', '/', '$', '\u{2013}', '\u{2014}', '\u{2015}'])
+        || (token.starts_with('%') && token.ends_with('%'))
+        || token.contains('\\')
+        || token.contains("://")
+        || token.contains("::")
+        || is_drive_path(token)
+        || is_filename_or_domain(token)
+        || HOSTS.contains(&token.to_ascii_lowercase().as_str())
+        || is_clean_encoded_text(token)
+    {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_letter = has_upper || has_lower;
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+
+    // Tokens containing '/' are likely relative paths unless they clearly look like base64 secrets.
+    if token.contains('/') {
+        return is_base64_secret(token, has_upper, has_lower, has_digit);
+    }
+
+    // Rule 1: standalone word mixing ASCII letters and digits (e.g. `hunter2`, API keys, hex tokens).
+    if has_letter && has_digit {
+        return true;
+    }
+
+    // Rule 2: base64-style secret even when it contains no digits.
+    is_base64_secret(token, has_upper, has_lower, has_digit)
+}
+
+fn is_drive_path(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn is_filename_or_domain(token: &str) -> bool {
+    let Some((stem, ext)) = token.rsplit_once('.') else { return false };
+    if stem.is_empty() || !(1..=5).contains(&ext.len()) {
+        return false;
+    }
+    if stem.contains('+') || stem.contains('=') {
+        return false;
+    }
+    let all_alnum = ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    let uniform_case =
+        ext.bytes().all(|b| !b.is_ascii_uppercase()) || ext.bytes().all(|b| !b.is_ascii_lowercase());
+    all_alnum && uniform_case
+}
+
+fn is_base64_syntax(word: &str) -> bool {
+    let trimmed = word.trim_end_matches('=');
+    let pad = word.len() - trimmed.len();
+    pad <= 2
+        && !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// Valid UTF-16LE base64 whose decoded text is printable ASCII was already inspected by `redact_encoded`.
+fn is_clean_encoded_text(word: &str) -> bool {
+    word.len() >= 16
+        && is_base64_syntax(word)
+        && decode(word).is_some_and(|t| {
+            !t.is_empty() && t.chars().all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace())
+        })
+}
+
+fn is_base64_secret(token: &str, has_upper: bool, has_lower: bool, has_digit: bool) -> bool {
+    if token.len() < 16 || !is_base64_syntax(token) {
+        return false;
+    }
+    if token.ends_with('=') || token.contains('+') {
+        return (has_upper && has_lower) || (has_digit && (has_upper || has_lower));
+    }
+    if token.len() < 20 {
+        return false;
+    }
+    let (upper, lower, transitions) = letter_case_stats(token);
+    if token.contains('/') {
+        has_upper && has_lower && has_digit && transitions >= 6
+    } else {
+        upper >= 5 && lower >= 5 && transitions >= 8
+    }
+}
+
+fn letter_case_stats(s: &str) -> (usize, usize, usize) {
+    let (mut upper, mut lower, mut transitions) = (0, 0, 0);
+    let mut prev: Option<bool> = None;
+    for b in s.bytes() {
+        if b.is_ascii_uppercase() {
+            upper += 1;
+            if prev == Some(false) {
+                transitions += 1;
+            }
+            prev = Some(true);
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+            if prev == Some(true) {
+                transitions += 1;
+            }
+            prev = Some(false);
+        }
+    }
+    (upper, lower, transitions)
 }
 
 /// Why this command line looks like an attack that runs code without a file. Empty when it does not.
@@ -376,5 +671,71 @@ mod tests {
         for plain in [format!("a -ep Bypass -enc {} b", encode(&cradle())), r"a -File C:\keys\token.ps1 -x 1".into()] {
             assert_eq!(redact(&plain), plain);
         }
+    }
+
+    #[test]
+    fn short_secret_flags_are_redacted() {
+        for (command, wanted) in [
+            ("tool.ps1 -p hunter2", "tool.ps1 -p [redacted]"),
+            ("tool.ps1 -p mysecretword", "tool.ps1 -p [redacted]"),
+            ("tool.ps1 -P:mysecretword", "tool.ps1 -P:[redacted]"),
+            ("tool.ps1 -k mykeyvalue", "tool.ps1 -k [redacted]"),
+            ("tool.ps1 -t mytokenvalue", "tool.ps1 -t [redacted]"),
+            ("tool.ps1 --pw mypass", "tool.ps1 --pw [redacted]"),
+            ("tool.ps1 -pw=mypass", "tool.ps1 -pw=[redacted]"),
+            ("tool.ps1 --secret mysecret", "tool.ps1 --secret [redacted]"),
+            ("tool.ps1 --token mytoken", "tool.ps1 --token [redacted]"),
+            ("tool.ps1 --auth myheader", "tool.ps1 --auth [redacted]"),
+            ("tool.ps1 /p:mysecret", "tool.ps1 /p:[redacted]"),
+            ("tool.ps1 -p \"multi word secret\" -x 1", "tool.ps1 -p \"[redacted]\" -x 1"),
+        ] {
+            assert_eq!(redact(command), wanted, "{command}");
+        }
+    }
+
+    #[test]
+    fn bare_secret_tokens_are_redacted() {
+        for (command, wanted) in [
+            ("tool.ps1 hunter2", "tool.ps1 [redacted]"),
+            ("powershell -Command \"tool.ps1 hunter2\"", "powershell -Command \"tool.ps1 [redacted]\""),
+            ("tool.ps1 'hunter2'", "tool.ps1 '[redacted]'"),
+            ("tool.ps1 dGhpcyBpcyBhIHNlY3JldA==", "tool.ps1 [redacted]"),
+            ("tool.ps1 YWJjZGVmZ2hpamtsbW5vcA==", "tool.ps1 [redacted]"),
+            ("tool.ps1 aB3dE5fG7+iJ9kL1/mN3oP5q==", "tool.ps1 [redacted]"),
+            ("tool.ps1 ghp_1234567890abcdef1234", "tool.ps1 [redacted]"),
+            ("tool.ps1 --opt=hunter2", "tool.ps1 --opt=[redacted]"),
+        ] {
+            assert_eq!(redact(command), wanted, "{command}");
+        }
+        // A bare secret inside an encoded PowerShell command is also caught.
+        assert_eq!(redact(&format!("a -enc {} b", encode("tool.ps1 hunter2"))), "a -enc [redacted] b");
+    }
+
+    #[test]
+    fn ordinary_commands_paths_and_flags_survive_redaction() {
+        for plain in [
+            r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\my tools\build2.ps1" -e ZABpAHIA"#,
+            r"powershell.exe -WindowStyle Hidden -Command Get-Process",
+            r#"powershell.exe -Command "Invoke-WebRequest https://example.invalid/a.zip -OutFile a.zip""#,
+            r"powershell.exe -Command Get-ChildItem C:\Users\bob123\report2026.csv",
+            r"rundll32.exe shell32.dll,Control_RunDLL desk.cpl",
+            r"regsvr32.exe /s /n /u /i:http://example.invalid/a.sct scrobj.dll",
+            r"regsvr32 /s C:\app\a2.dll",
+            r"cmd /k C:\a.bat",
+            r"pwsh -EncodedCommand ZABpAHIA",
+            r"mshta.exe vbscript:Close(1)",
+            r"tool.ps1 --http2 -v2 x64 utf8 win32 12345 Users/Bob1/Documents",
+        ] {
+            assert_eq!(redact(plain), plain, "{plain}");
+        }
+    }
+
+    #[test]
+    fn redact_is_bounded_and_handles_edge_inputs() {
+        for edge in ["", "\"", "\\\"", "'", "===", "=", ":", ".", "/", "\\", "a -p \"", "a -p \\\"", "a 🔑"] {
+            let _ = redact(edge);
+        }
+        let huge = "a1b2c3 ".repeat(10_000);
+        assert!(redact(&huge).chars().count() <= 32_768);
     }
 }

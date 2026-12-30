@@ -3,19 +3,17 @@
 ## Current State
 Phase 2 adds offline web warnings and Windows Firewall blocks for flagged programs. A WireGuard VPN (import, connect, disconnect, status) drives the official WireGuard for Windows client.
 MVP (scanner, guard, quarantine, updates, optional ClamAV, window, CLI) is unchanged underneath. Stages and limits are in PLAN.md.
+The deferred-gap round is closed: canaries refresh every 5 minutes, the overload re-check covers each user's Temp and Startup, the per-user guard stands by while the service runs, uninstall-service removes the VPN tunnel and stored config, command-line redaction catches bare secrets and short secret flags, and the VPN checks folder ownership on import and connect, hides split keys, and keeps its own error codes apart from Windows'.
 No license file yet: the owner has to choose one before publishing. Nothing is pushed; this is a local-only scratch repo.
 
 ## Known gaps (deferred, not fixed)
 - Web warnings cover visible HTTP(S) launch URLs and selected UTF-8 files. There is no browser or network interception.
 - Firewall changes need elevation and Windows PowerShell. Rules follow the executable path. Restore removes its rules and uninstall-service clears all Holdfast rules, including canary blocks. Live elevated firewall changes remain untested.
-- Canaries are planted once at startup, so a user added later gets none until the next start.
-- The service's overload re-check covers users' document folders, but not their Temp and Startup folders.
-- Command lines in events.jsonl are redacted by the word before a secret, so a bare one (`tool.ps1 hunter2`, `-p hunter2`) still leaks.
-- The service and the per-user guard can double-log or double-alert the same threat.
+- Redaction trades precision for coverage: technical identifiers that mix letters and digits (`SHA256`, `user123`) are redacted, and a bare secret of ordinary lowercase letters shorter than 20 characters still leaks unless a keyword precedes it. Key pieces shorter than 22 characters (an uneven split) still leak from WireGuard output; mixed-case paths with forward slashes are over-redacted from 22 characters.
+- The per-user guard stands by while the service reports running. If the service dies without the user guard noticing, coverage pauses until `restart_on_failure` brings it back; untested live.
 - A real elevated install/service start-stop test has not been run; it needs a VM or the owner present.
 - The VPN needs the official WireGuard for Windows installed separately; it is not bundled. No live tunnel, UAC step, or import into Program Files has been tested. There is no server picker and no VPN button in the window. Holdfast brings no VPN servers, so the user supplies a config from a provider or their own server.
-- The stored VPN config is protected by folder permissions, not encrypted, and `uninstall-service` leaves it and any active tunnel in place; delete `Program Files\Holdfast\vpn` by hand.
-- VPN security review (ticketed, not fixed): the split-key redaction threshold in `safe_text` is tuned for full 44-char keys, so two whitespace-separated 22-char halves of a key would still leak; the raw Windows error codes across the elevation boundary could theoretically collide; `turn_off` accepts `SERVICE_STOPPED` as success while `clean_up` requires absence, which may matter if the tunnel must survive reboot. All three need live testing to judge.
+- The stored VPN config is protected by folder permissions, not encrypted.
 
 ## Commands
 - `cargo test`, `cargo build --release`
