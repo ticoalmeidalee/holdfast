@@ -11,8 +11,9 @@ use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -425,7 +426,27 @@ struct Content {
     cache: Mutex<Cache>,
     /// Where `save` puts the cache. Nothing keeps it in memory only.
     file: Option<PathBuf>,
+    /// Held for a whole save, so an older copy can never replace a newer one.
+    saving: Mutex<()>,
+    /// Lookups and scans that are queued or running.
+    busy: AtomicUsize,
     report: fn(&Finding),
+}
+
+/// Counts as busy until dropped, whichever way the work ends.
+struct Busy(Arc<Content>);
+
+impl Busy {
+    fn new(content: &Arc<Content>) -> Self {
+        content.busy.fetch_add(1, Relaxed);
+        Self(content.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Content {
@@ -433,12 +454,13 @@ impl Content {
         // Results without the malware rules must never pass for full ones once the rules load.
         let file = file.filter(|_| engine.rules_loaded);
         let cache = Mutex::new(file.as_deref().map(Cache::load).unwrap_or_default());
-        Arc::new(Self { engine, cache, file, report })
+        Arc::new(Self { engine, cache, file, saving: Mutex::new(()), busy: AtomicUsize::new(0), report })
     }
 
-    /// Only copies under the lock, so a slow disk holds up no answer. After a failure the next call tries again.
+    /// Only copies under the cache lock, so a slow disk holds up no answer. After a failure the next call tries again.
     fn save(&self) {
         let Some(file) = &self.file else { return };
+        let _saving = self.saving.lock().unwrap();
         let checked = {
             let mut cache = self.cache.lock().unwrap();
             if !std::mem::take(&mut cache.unsaved) {
@@ -457,8 +479,9 @@ impl Content {
         // Apart from the scans, so slow ones do not hold up files that were checked before.
         static LOOKUPS: LazyLock<ThreadPool> = LazyLock::new(|| pool("lookup"));
         static SCANS: LazyLock<ThreadPool> = LazyLock::new(|| pool("scan"));
-        let content = self.clone();
+        let busy = Busy::new(self);
         LOOKUPS.spawn(move || {
+            let content = &busy.0;
             let path = exact_path(path);
             // Reading an online-only file would download it.
             let meta = path.metadata().ok().filter(|m| m.is_file() && !engine::is_cloud_only(m));
@@ -472,8 +495,8 @@ impl Content {
                 },
                 Entry::Vacant(new) => {
                     new.insert(Known::Waiting(vec![answer]));
-                    let content = content.clone();
-                    return SCANS.spawn(move || content.scan(key, &path));
+                    let busy = Busy::new(content);
+                    return SCANS.spawn(move || busy.0.scan(key, &path));
                 }
             };
             answer(block);
@@ -561,7 +584,7 @@ fn is_quarantined(path: &str) -> bool {
 /// Serves the driver for as long as the service runs. The driver starts on demand, so it is looked for again and again.
 pub fn serve(stop: &'static AtomicBool) {
     // On its own thread, because reading the quarantine folder can be slow and the kernel does not wait.
-    std::thread::spawn(|| {
+    let refresh = std::thread::spawn(|| {
         let mut next_clam = Instant::now();
         let mut use_clam = false;
         while !stop.load(Relaxed) {
@@ -576,13 +599,25 @@ pub fn serve(stop: &'static AtomicBool) {
                 }
                 refresh_content(use_clam);
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::park_timeout(Duration::from_secs(2)); // `finish` cuts it short.
         }
     });
     while !stop.load(Relaxed) {
         run_client_loop(stop, is_quarantined, check_content);
         std::thread::sleep(Duration::from_secs(1));
     }
+    finish(&refresh, Duration::from_secs(3));
+}
+
+/// The last save, once `refresh` has ended and nothing is being checked, or after `wait`.
+fn finish(refresh: &JoinHandle<()>, wait: Duration) {
+    refresh.thread().unpark();
+    let began = Instant::now();
+    let idle = || refresh.is_finished() && CONTENT.read().unwrap().as_ref().is_none_or(|c| c.busy.load(Relaxed) == 0);
+    while !idle() && began.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // After a timeout, a check that ends later is not saved, and that file is scanned again after a restart.
     save_content();
 }
 
@@ -846,7 +881,6 @@ mod tests {
     #[test]
     fn new_files_are_scanned_once_before_they_run() {
         use std::os::windows::fs::MetadataExt;
-        use std::sync::atomic::AtomicUsize;
         static REPORTS: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("holdfast-driver-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -985,7 +1019,6 @@ mod tests {
 
     #[test]
     fn results_survive_a_restart() {
-        use std::sync::atomic::AtomicUsize;
         static REPORTS: AtomicUsize = AtomicUsize::new(0);
         let count: fn(&Finding) = |_| { REPORTS.fetch_add(1, Relaxed); };
         let root = temp_folder("restart");
@@ -1090,6 +1123,63 @@ mod tests {
         std::fs::remove_dir(&file).unwrap();
         content.save();
         assert_eq!(kept(&start(&file, |_| {}), 1), checked, "a failed save is tried again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nothing_changes_the_saved_results_after_the_last_save() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        if is_driver_installed() {
+            return; // It would really answer the driver.
+        }
+        let root = temp_folder("shutdown");
+        let (file, app) = (root.join("cache.json"), root.join("app.exe"));
+        std::fs::write(&app, "clean").unwrap();
+        let content = start(&file, |_| {});
+        *CONTENT.write().unwrap() = Some(content.clone());
+        let settled = |count| {
+            let state = || (std::fs::read(&file).unwrap_or_default(), file.metadata().and_then(|m| m.modified()).ok());
+            let before = state();
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(state() == before, "written after the last save");
+            assert!(!content.cache.lock().unwrap().unsaved, "changed after the last save");
+            assert_eq!(Cache::load(&file).checked.len(), count);
+        };
+
+        // The answer comes before the result is kept, so a slow one holds the scan open past the stop.
+        content.check(app.to_str().unwrap().into(), Box::new(|_| std::thread::sleep(Duration::from_millis(400))));
+        serve(&STOP);
+        settled(1);
+
+        // The refresh thread is in the middle of a round that ends with a save.
+        let late = content.clone();
+        let refresh = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            late.cache.lock().unwrap().keep(1, false);
+            late.save();
+        });
+        finish(&refresh, Duration::from_secs(3));
+        settled(2);
+
+        // A save that has to wait for another one still writes what is newest once it runs.
+        let saving = content.saving.lock().unwrap();
+        content.cache.lock().unwrap().keep(2, false);
+        let late = content.clone();
+        let save = std::thread::spawn(move || late.save());
+        std::thread::sleep(Duration::from_millis(100));
+        content.cache.lock().unwrap().keep(3, false);
+        drop(saving);
+        save.join().unwrap();
+        settled(4);
+
+        // Work that never ends does not hold up the stop.
+        let _stuck = Busy::new(&content);
+        content.cache.lock().unwrap().keep(4, false);
+        let began = Instant::now();
+        finish(&refresh, Duration::from_millis(100));
+        assert!(began.elapsed() < Duration::from_secs(2), "took {:?}", began.elapsed());
+        settled(5);
+        *CONTENT.write().unwrap() = None;
         std::fs::remove_dir_all(root).unwrap();
     }
 
