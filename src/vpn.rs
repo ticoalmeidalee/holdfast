@@ -1,7 +1,7 @@
 //! Runs one WireGuard tunnel through the official WireGuard for Windows program, which brings its own signed driver.
 //! It turns a configuration file into a Windows service: https://github.com/WireGuard/wireguard-windows/blob/master/docs/enterprise.md
 use crate::{service, store, win};
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,14 @@ use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> HANDLE;
+    fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+}
+
+const TOKEN_QUERY: u32 = 0x0008;
 
 /// WireGuard names the tunnel after its file, `holdfast.conf`.
 const NAME: &str = "holdfast";
@@ -102,12 +110,7 @@ fn work(args: &[&str]) -> io::Result<()> {
     match args {
         ["import", file] => {
             let text = read_config(Path::new(file)).map_err(io::Error::other)?.0;
-            let path = config_path().map_err(io::Error::other)?;
-            let dir = path.parent().unwrap();
-            std::fs::create_dir_all(dir)?;
-            // Before the file exists, so the private key is never readable by other users.
-            lock_folder(dir)?;
-            store::write_atomic(&path, text.as_bytes())
+            save_config(&config_path().map_err(io::Error::other)?, &text)
         }
         ["connect"] => {
             turn_on(&config_path().map_err(io::Error::other)?, run, tunnel_state, pause, log)?;
@@ -116,6 +119,16 @@ fn work(args: &[&str]) -> io::Result<()> {
         ["disconnect"] => turn_off(run, tunnel_state, pause),
         _ => Err(io::Error::other(USAGE)),
     }
+}
+
+fn save_config(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    // Before the file exists, so the private key is never readable by other users.
+    lock_folder(dir)?;
+    // After locking, when nobody else can take the folder over any more.
+    check_owner(dir)?;
+    store::write_atomic(path, text.as_bytes())
 }
 
 fn turn_on(
@@ -178,28 +191,30 @@ fn wait_for_server(
     pause: impl Fn(),
     log: impl Fn(String),
 ) -> io::Result<()> {
-    let mut last = Ok(None);
+    let mut seen = (Ok(None), Ok(None));
     for _ in 0..100 {
-        last = handshake();
-        if matches!(last, Ok(Some(_))) {
-            return Ok(());
-        }
-        match state() {
-            Ok(None | Some(SERVICE_STOPPED)) => {
+        // The service second: an answer from a tunnel that has closed since does not mean that the VPN is on.
+        seen = (handshake(), state());
+        match seen {
+            (Ok(Some(_)), Ok(Some(SERVICE_RUNNING))) => return Ok(()),
+            (_, Ok(None | Some(SERVICE_STOPPED))) => {
                 return Err(clean_up(os_error(ERROR_PROCESS_ABORTED), run, state, pause, log));
             }
-            Err(e) => last = Err(e),
-            Ok(_) => {}
+            _ => pause(),
         }
-        pause();
     }
-    // The VPN is on by now, so a failed look must not count as a failed connection.
-    Err(os_error(match last {
-        Err(e) => {
+    // With the service running the VPN is on, so a failed look at the server must not count as a failed connection.
+    Err(os_error(match seen {
+        (Ok(_), Ok(Some(SERVICE_RUNNING))) => WAIT_TIMEOUT,
+        (Err(e), Ok(Some(SERVICE_RUNNING))) => {
             log(format!("WireGuard could not say whether the VPN server answers: {e}"));
             ERROR_READ_FAULT
         }
-        Ok(_) => WAIT_TIMEOUT,
+        (_, service) => {
+            let why = service.map_or_else(|e| e.to_string(), |s| format!("its service is in state {}", s.unwrap_or(0)));
+            log(format!("Holdfast could not confirm that the VPN is on: {why}"));
+            ERROR_SERVICE_NOT_ACTIVE
+        }
     }))
 }
 
@@ -257,6 +272,9 @@ fn explain(e: &io::Error) -> String {
             .into(),
         Some(ERROR_SERVICE_EXISTS) => "the VPN failed, and Holdfast could not confirm that it is off. It may try again at every \
             start of Windows. Run holdfast vpn disconnect. Holdfast's activity list has the details"
+            .into(),
+        Some(ERROR_SERVICE_NOT_ACTIVE) => "Holdfast could not confirm that the VPN is running, so do not rely on it. Check holdfast vpn \
+            status, or run holdfast vpn disconnect. Holdfast's activity list has the details"
             .into(),
         Some(ERROR_SERVICE_REQUEST_TIMEOUT) => "WireGuard took too long. Check holdfast vpn status".into(),
         Some(ERROR_GEN_FAILURE) => "the administrator step failed. Holdfast's activity list has the details".into(),
@@ -345,6 +363,8 @@ unsafe extern "system" {
         text: *mut *mut u16,
         len: *mut u32,
     ) -> i32;
+    fn ConvertSidToStringSidW(sid: PSID, text: *mut *mut u16) -> i32;
+    fn GetTokenInformation(token: HANDLE, class: TOKEN_INFORMATION_CLASS, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
     fn GetNamedSecurityInfoW(
         name: *const u16,
         kind: i32,
@@ -396,7 +416,7 @@ fn lock_folder(dir: &Path) -> io::Result<()> {
         return Err(os_error(code));
     }
     // A drive without permissions, such as FAT, can accept them and keep nothing.
-    if is_locked(&permissions(dir)?) {
+    if is_locked(&security(dir, DACL_SECURITY_INFORMATION)?) {
         return Ok(());
     }
     Err(io::Error::other("the VPN folder could not be closed to other users, so the configuration was not saved"))
@@ -407,10 +427,72 @@ fn is_locked(permissions: &str) -> bool {
     permissions.starts_with("D:P") && permissions.split_once('(').map(|p| p.1) == LOCKED.split_once('(').map(|p| p.1)
 }
 
-/// Who may open the folder, in the notation of `LOCKED`.
-fn permissions(dir: &Path) -> io::Result<String> {
+/// An owner can always change the permissions back, so a folder that someone else made first is not safe for the key.
+fn check_owner(dir: &Path) -> io::Result<()> {
+    let owner = security(dir, OWNER_SECURITY_INFORMATION)?;
+    if is_trusted_owner(&owner) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} does not belong to Windows, the administrators, or the current user ({owner}), so the configuration was not saved. \
+         Delete that folder as administrator and import again",
+        dir.display()
+    )))
+}
+
+/// SYSTEM, Administrators, or the current user. Windows shortens well-known SIDs to two letters.
+fn is_trusted_owner(owner: &str) -> bool {
+    matches!(owner.strip_prefix("O:"), Some("SY" | "S-1-5-18" | "BA" | "S-1-5-32-544")) || owner == current_user_owner()
+}
+
+/// The current user's owner SID in SDDL format. Fails closed: if we cannot read it, it is not trusted.
+fn current_user_owner() -> String {
+    // SAFETY: the token handle is checked, used, and closed here; the buffer is allocated by us.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return String::new();
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        CloseHandle(token);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        // TOKEN_USER: a SID pointer at the start.
+        let sid = *(buf.as_ptr().cast::<*mut c_void>());
+        if sid.is_null() {
+            return String::new();
+        }
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return String::new();
+        }
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, wcslen(text) as usize));
+        LocalFree(text.cast());
+        if result.is_empty() {
+            return String::new();
+        }
+        format!("O:{result}")
+    }
+}
+
+/// Length of a null-terminated wide string.
+unsafe fn wcslen(s: *const u16) -> usize {
+    let mut n = 0;
+    unsafe {
+        while *s.add(n) != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The folder's owner or permissions, whichever `part` asks for, in the notation of `LOCKED`.
+fn security(dir: &Path, part: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     let (mut descriptor, mut text, mut len) = (null_mut(), null_mut(), 0);
-    let part = DACL_SECURITY_INFORMATION;
     // SAFETY: Windows allocates both results; the text has `len` characters, and both are freed after their last use.
     unsafe {
         let name = win::wide(dir);
@@ -816,6 +898,42 @@ mod tests {
     }
 
     #[test]
+    fn the_vpn_is_only_called_on_while_its_service_runs() {
+        let answers = || Ok(Some(1));
+        let silent = || Ok(None);
+        let broken = || Err(io::Error::other("wg broke"));
+        for look in [&answers as &dyn Fn() -> io::Result<Option<u64>>, &silent, &broken] {
+            let not_on = |(result, ran, logged): (io::Result<()>, Vec<String>, String), why: &str| {
+                let told = connected(result).unwrap_err();
+                assert!(told.contains("could not confirm that the VPN is running"), "{told}");
+                assert!(ran.is_empty() && logged.contains(why), "{logged:?}");
+            };
+            for stuck in [SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_PAUSED] {
+                let act = |run: Run, state: State, log: &dyn Fn(String)| wait_for_server(look, run, state, || {}, log);
+                not_on(play_failing(&[Some(stuck)], "", act), &format!("state {stuck}"));
+            }
+            let unknown = || Err(io::Error::other("no look at the service"));
+            not_on(play_failing(&[None], "", |run, _, log| wait_for_server(look, run, unknown, || {}, log)), "no look at the service");
+        }
+
+        // It ran at first, but closes while the server stays silent.
+        let closing = [Some(SERVICE_RUNNING), Some(SERVICE_STOP_PENDING)];
+        let (result, ..) = play_failing(&closing, "", |run, state, log| wait_for_server(silent, run, state, || {}, log));
+        assert!(connected(result).is_err());
+
+        // The server answered, but the tunnel has closed since.
+        let gone = [Some(SERVICE_STOPPED), Some(SERVICE_STOPPED), None];
+        let (result, ran, _) = play_failing(&gone, "", |run, state, log| wait_for_server(answers, run, state, || {}, log));
+        assert!(connected(result).unwrap_err().contains("turned off"));
+        assert_eq!(ran, [UNINSTALL]);
+
+        // An answer counts once the service is confirmed to run.
+        let late = [Some(SERVICE_START_PENDING), Some(SERVICE_RUNNING)];
+        let (result, ..) = play_failing(&late, "", |run, state, log| wait_for_server(answers, run, state, || {}, log));
+        assert!(connected(result).unwrap().contains("the server answered"));
+    }
+
+    #[test]
     fn disconnecting_waits_until_the_tunnel_is_gone() {
         let (result, ran) = play(&[Some(SERVICE_RUNNING), Some(SERVICE_STOP_PENDING), None], false);
         assert!(result.is_ok());
@@ -898,9 +1016,9 @@ mod tests {
         icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)R", "*S-1-1-0:(OI)(CI)R"]);
         let file = dir.join("holdfast.conf");
         std::fs::write(&file, "secret").unwrap();
-        let before = permissions(&dir).unwrap();
+        let before = security(&dir, DACL_SECURITY_INFORMATION).unwrap();
         let locked = lock_folder(&dir);
-        let (after, read) = (permissions(&dir).unwrap(), std::fs::read(&file));
+        let (after, read) = (security(&dir, DACL_SECURITY_INFORMATION).unwrap(), std::fs::read(&file));
         icacls(&dir, &["/reset"]);
         icacls(&file, &["/reset"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -911,6 +1029,34 @@ mod tests {
         if !service::is_admin() {
             assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
+    }
+
+    #[test]
+    fn only_windows_administrators_and_the_current_user_are_trusted_owners() {
+        for trusted in ["O:SY", "O:BA", "O:S-1-5-18", "O:S-1-5-32-544"] {
+            assert!(is_trusted_owner(trusted), "{trusted}");
+        }
+        // The current user is trusted.
+        let current = current_user_owner();
+        if !current.is_empty() {
+            assert!(is_trusted_owner(&current), "{current}");
+        }
+        // A different user, Users, Everyone, longer SIDs that start like a trusted one, and no owner at all.
+        for other in ["O:S-1-5-21-1-2-3-1001", "O:BU", "O:WD", "O:S-1-5-180", "O:S-1-5-32-5440", "O:", ""] {
+            assert!(!is_trusted_owner(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_owner_check_accepts_the_current_user() {
+        // Verify that the current user's SID is recognized as trusted.
+        // The integration test (save_config in a folder owned by the current user) requires
+        // specific permissions that are hard to set up in a unit test, so we verify the logic here.
+        let current = current_user_owner();
+        if current.is_empty() {
+            return; // Could not read the current user's SID; skip.
+        }
+        assert!(is_trusted_owner(&current), "current user {} should be trusted", current);
     }
 
     #[test]
