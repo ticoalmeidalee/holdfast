@@ -6,7 +6,7 @@ use crate::engine::{self, Engine, Finding, Level, TOO_BIG, TOO_COMPLEX, Verdict}
 use crate::{clam, quarantine, scan, store, win};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::collections::hash_map::{Entry, HashMap};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::{Path, PathBuf};
@@ -377,17 +377,79 @@ enum Known {
     Waiting(Vec<Answer>),
 }
 
+/// Finished checks kept in memory and on disk, under 1 MB of JSON. Past this the oldest are dropped, in the order they
+/// were checked and not used, and those files are scanned again.
+const MAX_CHECKED: usize = 32_768;
+
+/// Results by `scan::content_key`, which includes the detection data version, so outdated ones are never found again.
+#[derive(Default)]
+struct Cache {
+    known: HashMap<u64, Known>,
+    /// Every result worth saving with its `block`, oldest first.
+    checked: VecDeque<(u64, bool)>,
+    unsaved: bool,
+}
+
+impl Cache {
+    /// Saved as `[Holdfast version, [[key, block], ...]]`. Anything unreadable means starting empty.
+    fn load(file: &Path) -> Self {
+        let mut cache = Self::default();
+        let saved = std::fs::read(file).unwrap_or_default();
+        if let Ok((version, checked)) = serde_json::from_slice::<(String, Vec<(u64, bool)>)>(&saved)
+            && version == env!("CARGO_PKG_VERSION")
+        {
+            for (key, block) in checked {
+                if cache.known.insert(key, Known::Checked { block }).is_none() {
+                    cache.keep(key, block);
+                }
+            }
+        }
+        cache.unsaved = false;
+        cache
+    }
+
+    fn keep(&mut self, key: u64, block: bool) {
+        self.checked.push_back((key, block));
+        self.unsaved = true;
+        if self.checked.len() > MAX_CHECKED
+            && let Some((oldest, _)) = self.checked.pop_front()
+        {
+            self.known.remove(&oldest);
+        }
+    }
+}
+
 /// One engine with everything it has checked. Replaced as a whole when detection data changes.
 struct Content {
     engine: Engine,
-    // shortcut: kept in memory only, so each file is scanned again after a restart. Save it if that proves slow.
-    known: Mutex<HashMap<u64, Known>>,
+    cache: Mutex<Cache>,
+    /// Where `save` puts the cache. Nothing keeps it in memory only.
+    file: Option<PathBuf>,
     report: fn(&Finding),
 }
 
 impl Content {
-    fn new(engine: Engine, report: fn(&Finding)) -> Arc<Self> {
-        Arc::new(Self { engine, known: Mutex::default(), report })
+    fn new(engine: Engine, report: fn(&Finding), file: Option<PathBuf>) -> Arc<Self> {
+        // Results without the malware rules must never pass for full ones once the rules load.
+        let file = file.filter(|_| engine.rules_loaded);
+        let cache = Mutex::new(file.as_deref().map(Cache::load).unwrap_or_default());
+        Arc::new(Self { engine, cache, file, report })
+    }
+
+    /// Only copies under the lock, so a slow disk holds up no answer. After a failure the next call tries again.
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let checked = {
+            let mut cache = self.cache.lock().unwrap();
+            if !std::mem::take(&mut cache.unsaved) {
+                return;
+            }
+            cache.checked.clone()
+        };
+        let json = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), checked)).expect("numbers and booleans");
+        if store::write_atomic(file, &json).is_err() {
+            self.cache.lock().unwrap().unsaved = true;
+        }
     }
 
     /// Returns at once. The answer comes from the cache or after a scan, however long that takes.
@@ -400,9 +462,10 @@ impl Content {
             let path = exact_path(path);
             // Reading an online-only file would download it.
             let meta = path.metadata().ok().filter(|m| m.is_file() && !engine::is_cloud_only(m));
-            let Some(meta) = meta else { return answer(false) };
-            let key = scan::cache_key(&path, &meta, content.engine.version);
-            let block = match content.known.lock().unwrap().entry(key) {
+            // A file that cannot be read for its key cannot be scanned either.
+            let key = meta.and_then(|_| scan::content_key(&path, content.engine.version).ok());
+            let Some(key) = key else { return answer(false) };
+            let block = match content.cache.lock().unwrap().known.entry(key) {
                 Entry::Occupied(mut known) => match known.get_mut() {
                     Known::Checked { block } => *block,
                     Known::Waiting(answers) => return answers.push(answer),
@@ -424,11 +487,21 @@ impl Content {
         // A file that was locked, for example, may be readable next time. Not fully checked still means allow.
         let retry = matches!(&verdict, Verdict::Incomplete(why) if why != TOO_BIG && why != TOO_COMPLEX);
         let before = {
-            let mut known = self.known.lock().unwrap();
+            let known = &mut self.cache.lock().unwrap().known;
             if retry { known.remove(&key) } else { known.insert(key, Known::Checked { block }) }
         };
         if let Some(Known::Waiting(answers)) = before {
             answers.into_iter().for_each(|answer| answer(block));
+        }
+        if !retry {
+            // A file that changed during the scan would leave the verdict on one version under the key of another.
+            let same = scan::content_key(path, self.engine.version).is_ok_and(|now| now == key);
+            let mut cache = self.cache.lock().unwrap();
+            if same {
+                cache.keep(key, block);
+            } else {
+                cache.known.remove(&key);
+            }
         }
         if let Verdict::Found(f) = &verdict
             && block
@@ -462,8 +535,18 @@ fn report_threat(f: &Finding) {
 fn refresh_content(use_clam: bool) {
     let version = engine::definitions_version() ^ use_clam as u64;
     if CONTENT.read().unwrap().as_ref().is_none_or(|c| c.engine.version != version) {
-        let new = Content::new(Engine::load(), report_threat);
+        let engine = Engine::load();
+        // First, so the new one starts with everything the old one knew.
+        save_content();
+        let new = Content::new(engine, report_threat, Some(store::data_dir().join("driver-cache.json")));
         *CONTENT.write().unwrap() = Some(new);
+    }
+}
+
+fn save_content() {
+    let content = CONTENT.read().unwrap().clone();
+    if let Some(content) = content {
+        content.save();
     }
 }
 
@@ -488,6 +571,8 @@ pub fn serve(stop: &'static AtomicBool) {
                 if Instant::now() >= next_clam {
                     use_clam = clam::is_ready();
                     next_clam = Instant::now() + Duration::from_secs(30);
+                    // Here and not after each scan, so a crash costs about 30 seconds of results, which are scanned again.
+                    save_content();
                 }
                 refresh_content(use_clam);
             }
@@ -498,6 +583,7 @@ pub fn serve(stop: &'static AtomicBool) {
         run_client_loop(stop, is_quarantined, check_content);
         std::thread::sleep(Duration::from_secs(1));
     }
+    save_content();
 }
 
 /// True when the `HoldfastMini` kernel minifilter service key is registered in Windows.
@@ -764,8 +850,7 @@ mod tests {
         static REPORTS: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("holdfast-driver-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        // The process id makes the hash new, in case this PC trusts the plain test file.
-        let threat = format!("{} {}", crate::engine::test_file_content(), std::process::id());
+        let threat = threat();
         let clean = "c".repeat(threat.len());
         let write = |name: &str, text: &str| {
             let path = root.join(name);
@@ -785,7 +870,7 @@ mod tests {
         };
         let mut engine = Engine::load();
         engine.use_clam = false;
-        let content = Content::new(engine, |_| { REPORTS.fetch_add(1, Relaxed); });
+        let content = Content::new(engine, |_| { REPORTS.fetch_add(1, Relaxed); }, None);
         let (port, mut kernel) = open_pipe("content");
         let client = std::thread::spawn(move || {
             port.answer_all(&AtomicBool::new(false), |_| false, |path, answer| content.check(path, answer));
@@ -807,14 +892,16 @@ mod tests {
         assert_eq!(run(&format!("{}.", nt(&root.join("dot.exe"))), FLAG_EXECUTE), VERDICT_BLOCK);
         assert_eq!(run(&nt(&root.join("dot.exe")), FLAG_EXECUTE), VERDICT_ALLOW);
 
-        // Same size and times, so the same cache key: a second scan would find nothing and allow it.
+        // The count of reports below shows that this did not scan it again.
+        assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_BLOCK, "remembered");
+        // Same size and times, but other content.
         let before = bad.metadata().unwrap();
         let file = std::fs::File::options().write(true).open(&bad).unwrap();
         (&file).write_all(clean.as_bytes()).unwrap();
         file.set_modified(before.modified().unwrap()).unwrap();
         drop(file);
         assert_eq!(before.last_write_time(), bad.metadata().unwrap().last_write_time());
-        assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_BLOCK, "remembered");
+        assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_ALLOW, "no longer a threat");
         // A changed file is a new one.
         std::fs::write(&good, format!("{threat} changed")).unwrap();
         assert_eq!(run(&nt(&good), FLAG_EXECUTE), VERDICT_BLOCK);
@@ -844,10 +931,10 @@ mod tests {
         std::fs::write(&path, "clean").unwrap();
         let mut engine = Engine::load();
         engine.use_clam = false;
-        let content = Content::new(engine, |_| {});
-        let key = scan::cache_key(&path, &path.metadata().unwrap(), content.engine.version);
+        let content = Content::new(engine, |_| {}, None);
+        let key = scan::content_key(&path, content.engine.version).unwrap();
         // As if a scan had begun, so nothing but that scan may answer.
-        content.known.lock().unwrap().insert(key, Known::Waiting(Vec::new()));
+        content.cache.lock().unwrap().known.insert(key, Known::Waiting(Vec::new()));
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..3 {
             let tx = tx.clone();
@@ -857,5 +944,163 @@ mod tests {
         content.scan(key, &path);
         assert_eq!([(); 3].map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()), [false; 3]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn temp_folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("holdfast-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// As after a start of the service. The version is fixed because another test moves the data folder meanwhile.
+    fn start(file: &Path, report: fn(&Finding)) -> Arc<Content> {
+        let mut engine = Engine::load();
+        (engine.use_clam, engine.rules_loaded, engine.version) = (false, true, 1);
+        Content::new(engine, report, Some(file.into()))
+    }
+
+    fn blocks(content: &Arc<Content>, path: &Path) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        content.check(path.to_str().unwrap().into(), Box::new(move |block| tx.send(block).unwrap()));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap()
+    }
+
+    /// Results are kept just after the answer, so the last one may take a moment.
+    fn kept(content: &Content, count: usize) -> VecDeque<(u64, bool)> {
+        let began = Instant::now();
+        loop {
+            let checked = content.cache.lock().unwrap().checked.clone();
+            if checked.len() >= count || began.elapsed() > Duration::from_secs(5) {
+                assert_eq!(checked.len(), count);
+                return checked;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The process id makes the hash new, in case this PC trusts the plain test file.
+    fn threat() -> String {
+        format!("{} {}", crate::engine::test_file_content(), std::process::id())
+    }
+
+    #[test]
+    fn results_survive_a_restart() {
+        use std::sync::atomic::AtomicUsize;
+        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+        let count: fn(&Finding) = |_| { REPORTS.fetch_add(1, Relaxed); };
+        let root = temp_folder("restart");
+        let (file, bad, good) = (root.join("cache.json"), root.join("bad.exe"), root.join("good.exe"));
+        std::fs::write(&bad, threat()).unwrap();
+        std::fs::write(&good, "clean").unwrap();
+
+        let first = start(&file, count);
+        assert!(blocks(&first, &bad) && !blocks(&first, &good));
+        let mut checked: Vec<_> = kept(&first, 2).into();
+        first.save();
+        drop(first);
+
+        let second = start(&file, count);
+        let mut loaded: Vec<_> = kept(&second, 2).into();
+        checked.sort();
+        loaded.sort();
+        assert_eq!(loaded, checked);
+        assert!(blocks(&second, &bad) && !blocks(&second, &good));
+        kept(&second, 2);
+        assert_eq!(REPORTS.load(Relaxed), 1, "not scanned again");
+
+        // Without the malware rules, results are neither used nor saved.
+        let mut engine = Engine::load();
+        (engine.use_clam, engine.rules_loaded) = (false, false);
+        let weak = Content::new(engine, |_| {}, Some(file.clone()));
+        kept(&weak, 0);
+        let saved = std::fs::read(&file).unwrap();
+        assert!(!blocks(&weak, &good));
+        kept(&weak, 1);
+        weak.save();
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_size_and_times_is_scanned_again() {
+        use std::os::windows::fs::MetadataExt;
+        let root = temp_folder("rewrite");
+        let path = root.join("app.exe");
+        // Larger than both fingerprinted ends together.
+        std::fs::write(&path, vec![b'c'; 20_000]).unwrap();
+        let content = start(&root.join("cache.json"), |_| {});
+        assert!(!blocks(&content, &path));
+        kept(&content, 1);
+
+        let before = path.metadata().unwrap();
+        let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.write_all(threat().as_bytes()).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        let after = path.metadata().unwrap();
+        let identity = |m: &std::fs::Metadata| (m.file_size(), m.last_write_time(), m.creation_time());
+        assert_eq!(identity(&before), identity(&after));
+        assert!(blocks(&content, &path), "the clean verdict was for other content");
+        kept(&content, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_changed_during_its_scan_is_not_remembered() {
+        let root = temp_folder("changed");
+        let path = root.join("app.exe");
+        std::fs::write(&path, "before").unwrap();
+        let content = start(&root.join("cache.json"), |_| {});
+        let key = scan::content_key(&path, content.engine.version).unwrap();
+        std::fs::write(&path, "after, and longer").unwrap();
+        content.scan(key, &path);
+        let cache = content.cache.lock().unwrap();
+        assert!(cache.known.is_empty() && cache.checked.is_empty());
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_unwritable_cache_file_costs_only_the_saved_results() {
+        let root = temp_folder("damaged");
+        let (file, bad) = (root.join("cache.json"), root.join("bad.exe"));
+        std::fs::write(&bad, threat()).unwrap();
+        let whole = format!(r#"["{}",[[7,true],[8,false]]]"#, env!("CARGO_PKG_VERSION"));
+        std::fs::write(&file, &whole).unwrap();
+        assert_eq!(kept(&start(&file, |_| {}), 2), [(7, true), (8, false)]);
+
+        for damaged in [&whole.as_bytes()[..whole.len() - 4], b"", b"\xff\0garbage", b"{}", br#"["another version",[[7,true]]]"#] {
+            std::fs::write(&file, damaged).unwrap();
+            let content = start(&file, |_| {});
+            kept(&content, 0);
+            assert!(blocks(&content, &bad));
+            let checked = kept(&content, 1);
+            content.save();
+            assert_eq!(kept(&start(&file, |_| {}), 1), checked, "replaced by a good one");
+        }
+
+        // A folder in its place can be neither read nor replaced.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let content = start(&file, |_| {});
+        assert!(blocks(&content, &bad));
+        let checked = kept(&content, 1);
+        content.save();
+        assert!(blocks(&content, &bad), "still works from memory");
+        std::fs::remove_dir(&file).unwrap();
+        content.save();
+        assert_eq!(kept(&start(&file, |_| {}), 1), checked, "a failed save is tried again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_cache_drops_the_oldest_results_when_full() {
+        let mut cache = Cache::default();
+        for key in 0..MAX_CHECKED as u64 + 2 {
+            cache.known.insert(key, Known::Checked { block: false });
+            cache.keep(key, false);
+        }
+        assert_eq!((cache.checked.len(), cache.known.len()), (MAX_CHECKED, MAX_CHECKED));
+        assert!(!cache.known.contains_key(&0) && !cache.known.contains_key(&1) && cache.known.contains_key(&2));
     }
 }

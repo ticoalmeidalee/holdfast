@@ -5,7 +5,8 @@ use crate::{store, win};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -77,6 +78,25 @@ pub fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
         h.update(n.to_le_bytes());
     }
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+}
+
+/// How much of each end of a file goes into `content_key`.
+const FINGERPRINT: u64 = 4 << 10;
+
+/// `cache_key` plus the first and last 4 KiB, so a rewrite that puts the old size and times back is a new file.
+/// Accepted risk: a rewrite with the same size and times that only differs between those two parts keeps its key.
+/// Opens the file, which would download an online-only one.
+pub fn content_key(path: &Path, version: u64) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let mut ends = Vec::new();
+    (&file).take(FINGERPRINT).read_to_end(&mut ends)?;
+    file.seek(SeekFrom::Start(meta.file_size().saturating_sub(FINGERPRINT)))?;
+    file.take(FINGERPRINT).read_to_end(&mut ends)?;
+    let mut h = Sha256::new();
+    h.update(cache_key(path, &meta, version).to_le_bytes());
+    h.update(ends);
+    Ok(u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()))
 }
 
 /// The places malware usually lands or starts from, plus every program running now.
@@ -227,6 +247,37 @@ mod tests {
         assert!(!is_recent(&file.metadata().unwrap()));
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn content_key_covers_both_ends_of_a_file_but_not_its_middle() {
+        let path = std::env::temp_dir().join(format!("holdfast-ends-{}", std::process::id()));
+        let time = std::time::SystemTime::now();
+        // One file throughout, so the created date stays the same as well.
+        let mut file = File::create(&path).unwrap();
+        let mut key_with_change_at = |at: Option<usize>| {
+            use std::io::Write;
+            let mut data = vec![b'a'; 12 << 10];
+            if let Some(at) = at {
+                data[at] = b'b';
+            }
+            file.rewind().unwrap();
+            file.write_all(&data).unwrap();
+            file.set_modified(time).unwrap();
+            content_key(&path, 1).unwrap()
+        };
+        let same = key_with_change_at(None);
+        assert_eq!(key_with_change_at(None), same);
+        for at in [0, 4095, 8192, 12287] {
+            assert_ne!(key_with_change_at(Some(at)), same, "byte {at}");
+        }
+        for at in [4096, 8191] {
+            assert_eq!(key_with_change_at(Some(at)), same, "byte {at} is outside, the accepted risk");
+        }
+        assert_ne!(content_key(&path, 2).unwrap(), key_with_change_at(None), "new definitions");
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        assert!(content_key(&path, 1).is_err());
     }
 
     #[test]
