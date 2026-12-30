@@ -5,7 +5,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
@@ -14,11 +14,16 @@ use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
 #[path = "ransom.rs"]
 pub mod ransom;
 #[path = "script.rs"]
+#[allow(dead_code)] // `redact` is unused now that no part of a command line is logged.
 mod script;
 
 const SHARING_VIOLATION: i32 = 32;
 /// Ransomware usually starts encrypting soon after launch.
 const RECENT_START: Duration = Duration::from_secs(600);
+
+/// The activity log shows which files were on this PC and when, so it does not go back forever.
+const LOG_DAYS: u64 = 30;
+const LOG_EVENTS: usize = 2000;
 
 type Shared = Arc<RwLock<Arc<Engine>>>;
 
@@ -97,6 +102,52 @@ fn may_stop(path: &Path) -> bool {
     true
 }
 
+/// A path for the activity log: `~` for the user's folder, whose name is often a person's, and no middle when it is long.
+fn brief(path: &Path) -> String {
+    let profiles = win::known_folder(&FOLDERID_UserProfiles).unwrap_or_default();
+    let below = |base: &Path| base.components().count() + 1;
+    let (root, skip) = match path.components().next() {
+        _ if profiles.has_root() && win::starts_with_ignore_case(path, &profiles) && path.components().count() > below(&profiles) => {
+            ("~".into(), below(&profiles))
+        }
+        Some(Component::Prefix(p)) => (p.as_os_str().to_string_lossy().into_owned(), 1),
+        _ => (String::new(), 0),
+    };
+    let names = path.components().skip(skip).filter(|c| matches!(c, Component::Normal(_)));
+    let names: Vec<_> = names.map(|c| c.as_os_str().to_string_lossy()).collect();
+    match &names[..] {
+        [first, _, .., parent, name] if names.len() > 4 => format!(r"{root}\{first}\…\{parent}\{name}"),
+        _ => format!(r"{root}\{}", names.join(r"\")),
+    }
+}
+
+/// Drops events that are too old or too many, and the command lines that older versions stored.
+fn prune_log(dir: &Path) -> std::io::Result<()> {
+    for name in ["events.jsonl", "events.old.jsonl"] {
+        let path = dir.join(name);
+        let data = match fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            data => data?,
+        };
+        let text = String::from_utf8_lossy(&data);
+        let events = text.lines().filter_map(|l| serde_json::from_str::<store::Event>(l).ok());
+        let mut kept: Vec<_> = events.filter(|e| store::now().saturating_sub(e.time) < LOG_DAYS * 24 * 3600).collect();
+        kept.drain(..kept.len().saturating_sub(LOG_EVENTS));
+        let mut new = String::new();
+        for mut event in kept {
+            if let Some(end) = event.text.find(". Command: ") {
+                event.text.truncate(end);
+            }
+            new += &(serde_json::to_string(&event)? + "\n");
+        }
+        // An event that was added meanwhile would be lost. The next run tries again.
+        if new.as_bytes() != data && fs::metadata(&path)?.len() == data.len() as u64 {
+            store::write_atomic(&path, new.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 fn defer_to_service(service: bool, running: impl FnOnce() -> bool) -> bool {
     // The user guard stands by while SYSTEM owns file and process responses.
     !service && running()
@@ -136,7 +187,7 @@ pub fn run_as(service: bool) -> Result<(), String> {
             Ok(()) => {
                 watched.push((root.clone(), profiles.as_ref() == Some(&root)));
             }
-            Err(e) => store::log_event("warning", format!("Cannot watch {}: {e}", root.display())),
+            Err(e) => store::log_event("warning", format!("Cannot watch {}: {}", brief(&root), without_paths(e))),
         }
     }
     if watched.is_empty() {
@@ -148,6 +199,10 @@ pub fn run_as(service: bool) -> Result<(), String> {
         store::log_event("warning", "Guard started without usable malware rules. Trying to download them.");
     }
 
+    if service {
+        // SYSTEM may open the VPN's folder without asking the user.
+        crate::vpn::protect_stored();
+    }
     let shared = engine.clone();
     std::thread::spawn(move || watch_processes(&shared, service));
     let shared = engine.clone();
@@ -161,10 +216,10 @@ pub fn run_as(service: bool) -> Result<(), String> {
             &dns_flag,
             || crate::web::is_enabled() && !defer_to_service(service, crate::service::running),
             || current(&shared),
-            |qname, matched| {
-                let text = format!("Web Shield blocked {qname} (matched {matched})");
-                store::log_event("blocked", &text);
-                notify_user("Malicious site blocked", &format!("Blocked {qname}"));
+            // Only the entry on the list: the rest of the name can identify the user or what was looked at.
+            |_, matched| {
+                store::log_event("blocked", format!("Web Shield blocked {matched}"));
+                notify_user("Malicious site blocked", "A site on the web blocklist was blocked. Holdfast's Activity page has the details.");
             },
         );
     });
@@ -175,6 +230,12 @@ pub fn run_as(service: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A watching error in words, without the files it was about.
+fn without_paths(mut e: notify::Error) -> notify::Error {
+    e.paths.clear();
+    e
+}
+
 fn current(engine: &Shared) -> Arc<Engine> {
     engine.read().unwrap().clone()
 }
@@ -183,9 +244,16 @@ fn current(engine: &Shared) -> Arc<Engine> {
 fn keep_updated(engine: &Shared) {
     let mut next_update = Instant::now();
     let mut next_clam = Instant::now();
+    let mut next_prune = Instant::now();
     let mut clam_error = String::new();
     let mut use_clam = false;
     loop {
+        if Instant::now() >= next_prune {
+            if let Err(e) = prune_log(&store::data_dir()) {
+                store::log_event("warning", format!("Old activity could not be deleted: {e}"));
+            }
+            next_prune = Instant::now() + Duration::from_secs(3600);
+        }
         if Instant::now() >= next_clam {
             if let Err(e) = clam::start()
                 && e != clam_error
@@ -216,7 +284,7 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
         Verdict::Clean => return None,
         Verdict::Incomplete(why) => {
             if file.exists() {
-                store::log_event("info", format!("Not fully checked: {} ({why})", file.display()));
+                store::log_event("info", format!("Not fully checked: {} ({why})", brief(file)));
             }
             return None;
         }
@@ -226,7 +294,7 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
     if store::load_hashes("allowed.txt").contains(&f.sha256) {
         return None;
     }
-    let path = f.path.display();
+    let path = brief(&f.path);
     if f.level == Level::Suspicious {
         store::log_event("warning", format!("Suspicious, left in place: {path} ({})", f.threat));
         return None;
@@ -245,19 +313,23 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
     match result {
         Ok(()) => {
             store::log_event("blocked", format!("Quarantined {path} ({})", f.threat));
-            notify_user("Threat blocked", &format!("{} was moved to quarantine.", f.path.display()));
+            notify_user("Threat blocked", "A file was moved to quarantine. Holdfast's Activity page has the details.");
         }
         // Still being written: the caller tries again.
         Err(e) if process.is_none() && e.raw_os_error() == Some(SHARING_VIOLATION) => return Some(e),
         Err(e) => {
             store::log_event("warning", format!("Threat NOT removed: {path} ({}): {e}", f.threat));
-            notify_user("Threat found but not removed", &format!("{path}: {e}"));
+            notify_user("Threat found but not removed", "A threat is still on this PC. Holdfast's Activity page shows where.");
         }
     }
     None
 }
 
-fn notify_user(title: &str, text: &str) {
+/// Windows keeps notifications in its history, so they hold fixed text only: `'static` keeps names and paths out.
+fn notify_user(title: &'static str, text: &'static str) {
+    if cfg!(test) {
+        return;
+    }
     use tauri_winrt_notification::Toast;
     let _ = Toast::new(Toast::POWERSHELL_APP_ID).title(&format!("Holdfast: {title}")).text1(text).show();
 }
@@ -318,7 +390,7 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
                         }
                     }
                 }
-                Err(e) => store::log_event("warning", format!("File watching problem: {e}")),
+                Err(e) => store::log_event("warning", format!("File watching problem: {}", without_paths(e))),
             }
         }
         for (path, p) in retry_rx.try_iter() {
@@ -333,7 +405,7 @@ fn watch_files(engine: &Shared, rx: &mpsc::Receiver<notify::Result<notify::Event
                 let busy = check_canary(&canaries, &path).or_else(|| check_file(&engine, &mut engine.scanner(), &path));
                 let Some(busy) = busy else { return };
                 if p.tries >= 20 {
-                    store::log_event("warning", format!("Could not check {}: {busy}", path.display()));
+                    store::log_event("warning", format!("Could not check {}: {busy}", brief(&path)));
                     return;
                 }
                 let due = Instant::now() + Duration::from_millis(250 * (p.tries as u64 + 1));
@@ -367,10 +439,10 @@ fn check_canary(canaries: &Mutex<Vec<PathBuf>>, path: &Path) -> Option<std::io::
 /// Windows does not tell who wrote a file without a driver, so the culprit is a guess. It is stopped only
 /// when a single program fits, because stopping the wrong one could lose the user's work.
 fn stop_ransomware(canary: &Path) {
-    let changed = format!("Possible ransomware: decoy file {} was changed", canary.display());
+    let changed = format!("Possible ransomware: decoy file {} was changed", brief(canary));
     let suspects = recent_unknown_programs();
     let Some(path) = only_program(suspects.iter().map(|(_, path)| path.as_path())) else {
-        let mut names: Vec<_> = suspects.iter().map(|(_, path)| path.display().to_string()).collect();
+        let mut names: Vec<_> = suspects.iter().map(|(_, path)| brief(path)).collect();
         names.sort();
         names.dedup();
         let names = if names.is_empty() { "none".into() } else { names.join(", ") };
@@ -378,16 +450,16 @@ fn stop_ransomware(canary: &Path) {
         notify_user("Possible ransomware", "A decoy file was changed. Holdfast could not tell which program did it. Disconnect from the network and check your files.");
         return;
     };
-    let guess = format!("{} (best guess: the only unsigned program started in the last 10 minutes)", path.display());
+    let guess = format!("{} (best guess: the only unsigned program started in the last 10 minutes)", brief(path));
     // Every copy is tried, even after one fails.
     let failed = suspects.iter().filter(|(process, _)| !process.kill()).count();
     crate::firewall::block(path);
     if failed == 0 {
         store::log_event("blocked", format!("{changed}. Stopped {guess}"));
-        notify_user("Possible ransomware stopped", &format!("A decoy file was changed. Holdfast stopped {}. Check your files.", path.display()));
+        notify_user("Possible ransomware stopped", "A decoy file was changed. Holdfast stopped the program that most likely did it. Check your files. Holdfast's Activity page has the details.");
     } else {
         store::log_event("warning", format!("{changed}. Could not stop {guess}"));
-        notify_user("Possible ransomware still running", &format!("A decoy file was changed. Holdfast could not stop {}.", path.display()));
+        notify_user("Possible ransomware still running", "A decoy file was changed. Holdfast could not stop the program that most likely did it. Disconnect from the network. Holdfast's Activity page has the details.");
     }
 }
 
@@ -503,15 +575,12 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
     if may_stop(&program)
         && let Some(why) = script::ransomware_command(&program, command)
     {
-        let excerpt: String = script::redact(command).chars().take(300).collect();
         if process.kill() {
-            let text = format!("Blocked ransomware rollback wipe: {why}. Command: {excerpt}");
-            store::log_event("blocked", &text);
-            notify_user("Ransomware wipe blocked", &format!("{why}. Holdfast stopped the process."));
+            store::log_event("blocked", format!("Blocked ransomware rollback wipe: {why}"));
+            notify_user("Ransomware wipe blocked", "Holdfast stopped a program that tried to disable file recovery. Its Activity page has the details.");
         } else {
-            let text = format!("Possible ransomware rollback wipe (could not stop): {why}. Command: {excerpt}");
-            store::log_event("warning", &text);
-            notify_user("Shadow copy wipe detected", &format!("{why}. Disconnect from the network and check your PC."));
+            store::log_event("warning", format!("Possible ransomware rollback wipe (could not stop): {why}"));
+            notify_user("File recovery under attack", "Holdfast could not stop a program that tried to disable file recovery. Disconnect from the network and check your PC.");
         }
         return;
     }
@@ -522,9 +591,9 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
             _ => None,
         };
         if let Some(domain) = engine.domains.find(command).or_else(|| engine.domains.find(decoded.as_deref()?)) {
-            let text = format!("{} started with a URL on the web blocklist ({domain}). Nothing was stopped.", program.display());
-            store::log_event("warning", &text);
-            notify_user("Suspicious URL", &text);
+            let program = brief(&program);
+            store::log_event("warning", format!("{program} started with a URL on the web blocklist ({domain}). Nothing was stopped."));
+            notify_user("Suspicious URL", "A program was started with an address on the web blocklist. Nothing was stopped. Holdfast's Activity page has the details.");
         }
     }
     let Some(host) = host else { return };
@@ -538,12 +607,12 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
         // The host may only be reading this file, or be a window the user works in, so it is left running.
         let malicious = matches!(&verdict, Verdict::Found(f) if f.level == Level::Malicious);
         if let Some(e) = respond(&path, verdict, None) {
-            store::log_event("warning", format!("Threat NOT removed: {}: {e}", path.display()));
+            store::log_event("warning", format!("Threat NOT removed: {}: {e}", brief(&path)));
         }
         if malicious {
-            let text = format!("{host} was started with {} and was not stopped. It may still be running it.", path.display());
-            store::log_event("warning", text.as_str());
-            notify_user("Check a running script", &text);
+            let path = brief(&path);
+            store::log_event("warning", format!("{host} was started with {path} and was not stopped. It may still be running it."));
+            notify_user("Check a running script", "A malicious script may still be running. Holdfast's Activity page has the details.");
         }
     }
     if may_stop(&program) {
@@ -567,13 +636,11 @@ fn report_fileless(host: &str, command: &str, memory: &Memory) {
             return;
         }
     }
-    // Shortened last, so a cut cannot hide the word that marks a secret.
-    let excerpt: String = script::redact(command).chars().take(300).collect();
     let text = format!("{host} was started in a way attacks often use: {}. Nothing was stopped", why.join(", "));
     let kind = if why == [script::ENCODED] { "info" } else { "warning" };
-    store::log_event(kind, format!("{text}. Command: {excerpt}"));
+    store::log_event(kind, text);
     if kind == "warning" {
-        notify_user("Suspicious script", &format!("{text}. If you did not start this, disconnect from the network and run a scan."));
+        notify_user("Suspicious script", "A script was started in a way attacks often use. If you did not start one, disconnect from the network and run a scan. Holdfast's Activity page has the details.");
     }
 }
 
@@ -605,6 +672,78 @@ mod tests {
         assert!(planted.contains(&users.join(r"bob\Desktop\passwords.txt")));
         assert_eq!(planted.len(), 6);
         fs::remove_dir_all(users).unwrap();
+    }
+
+    #[test]
+    fn alarms_about_commands_do_not_log_the_command() {
+        const CHILD: &str = "HOLDFAST_LOG_TEST";
+        let root = std::env::temp_dir().join(format!("hf-commands-{}", std::process::id()));
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let memory = Memory::default();
+            report_fileless("mshta", "mshta https://example.com/run?token=hunter2", &memory);
+            // A harmless program with the name that matters, waiting for input.
+            let program = root.join("vssadmin.exe");
+            fs::copy(win::system32("cmd.exe"), &program).unwrap();
+            let mut running = win::hidden(&program).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let process = win::Process::open(running.id()).unwrap();
+            check_script(&Engine::load(), &process, "vssadmin delete shadows /all hunter2", &memory);
+            running.wait().unwrap();
+            return;
+        }
+        fs::create_dir_all(&root).unwrap();
+        let done = win::hidden(std::env::current_exe().unwrap())
+            .args(["--exact", "guard::tests::alarms_about_commands_do_not_log_the_command"])
+            .env(CHILD, &root).env("HOLDFAST_WATCH", &root).env("HOLDFAST_DATA", root.join("data"))
+            .output().unwrap();
+        let log = fs::read_to_string(root.join(r"data\events.jsonl")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        assert!(log.contains("mshta runs code from the web") && log.contains("vssadmin tried to delete"), "the reasons stay: {log}");
+        for part in ["hunter2", "example.com", "Command:", "/all"] {
+            assert!(!log.contains(part), "{log}");
+        }
+    }
+
+    #[test]
+    fn old_and_surplus_events_and_stored_commands_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("hf-prune-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let day = 24 * 3600;
+        let line = |days: u64, text: &str| {
+            let event = store::Event { time: store::now() - days * day, kind: "warning".into(), text: text.into() };
+            serde_json::to_string(&event).unwrap() + "\n"
+        };
+        let log = dir.join("events.jsonl");
+        let texts = |path: &Path| -> Vec<String> {
+            let text = fs::read_to_string(path).unwrap();
+            text.lines().map(|l| serde_json::from_str::<store::Event>(l).unwrap().text).collect()
+        };
+        let mixed = line(31, "too old") + &line(29, "mshta was started: reason. Command: mshta hunter2") + &line(0, "new");
+        fs::write(&log, &mixed).unwrap();
+        fs::write(dir.join("events.old.jsonl"), &mixed).unwrap();
+        prune_log(&dir).unwrap();
+        for name in ["events.jsonl", "events.old.jsonl"] {
+            assert_eq!(texts(&dir.join(name)), ["mshta was started: reason", "new"], "{name}");
+        }
+        fs::write(&log, (0..2100).map(|i| line(0, &i.to_string())).collect::<String>()).unwrap();
+        prune_log(&dir).unwrap();
+        let kept = texts(&log);
+        assert_eq!((kept.len(), kept[0].as_str(), kept[1999].as_str()), (2000, "100", "2099"), "the newest stay");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn logged_paths_leave_out_the_user_and_the_middle() {
+        let users = win::known_folder(&FOLDERID_UserProfiles).unwrap();
+        for (path, wanted) in [
+            (users.join(r"ann\Downloads\evil.exe"), r"~\Downloads\evil.exe"),
+            (users.join(r"ann\AppData\Local\Temp\a\b\evil.exe"), r"~\AppData\…\b\evil.exe"),
+            (r"C:\ProgramData\evil.exe".into(), r"C:\ProgramData\evil.exe"),
+            (r"D:\one\two\three\four\evil.exe".into(), r"D:\one\…\four\evil.exe"),
+        ] {
+            assert_eq!(brief(&path), wanted);
+        }
     }
 
     #[test]

@@ -44,6 +44,7 @@ actor Checker {
     }
 
     func coverage() -> CheckResult {
+        removeOrphans()
         run(4, "", label: "Detection lists")
     }
 
@@ -139,6 +140,50 @@ actor Checker {
         return rows
     }
 
+    // Only imports create these, and the actor runs one at a time, so any found here was left by a crash.
+    // Older versions named them with a bare UUID.
+    private func removeOrphans() {
+        let items = (try? manager.contentsOfDirectory(at: support, includingPropertiesForKeys: nil)) ?? []
+        for item in items where item.lastPathComponent.hasPrefix("staged-") || UUID(uuidString: item.lastPathComponent) != nil {
+            try? manager.removeItem(at: item)
+        }
+    }
+
+    private static func lowercased(_ bytes: Data.SubSequence) -> [UInt8] {
+        bytes.map { (65...90).contains($0) ? $0 + 32 : $0 }
+    }
+
+    // Every SHA-256 in the text, one per line. Names, dates and other columns are left out.
+    // Finds the same hashes as parse_hashes in core/src/lib.rs.
+    private static func hashLines(_ bytes: Data) -> Data {
+        let words = bytes.split { !((48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)) }
+        let hashes = words.filter { word in
+            word.count == 64 && word.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+        }
+        return lines(hashes.map(lowercased))
+    }
+
+    // The list without comments and blank lines. A line that is not a domain stays, so that validation still refuses it.
+    private static func domainLines(_ bytes: Data) -> Data {
+        let text = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? bytes.dropFirst(3) : bytes
+        let isSpace: (UInt8) -> Bool = { $0 == 32 || (9...13).contains($0) }
+        let names = text.split(separator: 10).map { line -> Data.SubSequence in
+            let start = line.drop(while: isSpace)
+            return start.prefix((start.lastIndex { !isSpace($0) }.map { $0 - start.startIndex + 1 }) ?? 0)
+        }
+        return lines(names.filter { !$0.isEmpty && $0.first != 35 }.map(lowercased))
+    }
+
+    private static func lines(_ items: [[UInt8]]) -> Data {
+        var seen = Set<[UInt8]>()
+        var output = Data()
+        for item in items where seen.insert(item).inserted {
+            output.append(contentsOf: item)
+            output.append(10)
+        }
+        return output
+    }
+
     private func install(_ source: URL, hashes: Bool) throws -> CheckResult {
         let file = try FileHandle(forReadingFrom: source)
         defer { try? file.close() }
@@ -149,15 +194,21 @@ actor Checker {
             }
             bytes.append(part)
         }
+        guard String(data: bytes, encoding: .utf8) != nil else {
+            return CheckResult(source.lastPathComponent, "Choose a UTF-8 text list.")
+        }
+        // Only the indicators are kept, never the rest of the imported file.
+        let list = hashes ? Self.hashLines(bytes) : Self.domainLines(bytes)
         try manager.createDirectory(at: support, withIntermediateDirectories: true)
-        let staged = support.appendingPathComponent(UUID().uuidString)
-        try bytes.write(to: staged, options: .atomic)
+        removeOrphans()
+        let staged = support.appendingPathComponent("staged-" + UUID().uuidString)
+        try list.write(to: staged, options: .atomic)
         defer { try? manager.removeItem(at: staged) }
         let result = run(hashes ? 2 : 3, staged.path, label: source.lastPathComponent)
         guard result.status == 0 else { return result }
         try Task.checkCancellation()
         // Publish exactly the bytes validated, even if the external file changed meanwhile.
-        try bytes.write(to: support.appendingPathComponent(hashes ? "hashes.txt" : "domains.txt"), options: .atomic)
+        try list.write(to: support.appendingPathComponent(hashes ? "hashes.txt" : "domains.txt"), options: .atomic)
         return result
     }
 }

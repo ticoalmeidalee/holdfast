@@ -1,17 +1,19 @@
 //! Optional second engine: the official ClamAV build, run as its own local process.
 use crate::engine::{Level, TOO_COMPLEX};
-use crate::{store, win};
+use crate::{store, vpn, win};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const ZIP_URL: &str =
     "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip";
 const ZIP_SHA256: &str = "90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4";
 const PORT: u16 = 33917;
+/// ClamAV gives up on a file after a minute, so older leftovers belong to no scan.
+const LEFTOVER: Duration = Duration::from_secs(3600);
 
 fn dir() -> PathBuf {
     store::data_dir().join("clamav")
@@ -87,6 +89,25 @@ pub fn update() -> Result<(), String> {
     Ok(())
 }
 
+/// Deletes unpacked copies of the user's files that interrupted scans left behind.
+/// One that another program holds open stays until the next time.
+fn clear_temp(temp: &Path, older_than: Duration) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        if age >= older_than {
+            let _ = if meta.is_file() { fs::remove_file(entry.path()) } else { fs::remove_dir_all(entry.path()) };
+        }
+    }
+}
+
+/// Only while ClamAV is not running.
+fn prepare_temp(temp: &Path) -> io::Result<()> {
+    clear_temp(temp, Duration::ZERO);
+    fs::create_dir_all(temp)?;
+    vpn::make_folder_private(temp)
+}
+
 /// Starts ClamAV if needed and waits for it to load its definitions.
 pub fn start() -> Result<(), String> {
     if !is_installed() {
@@ -95,17 +116,18 @@ pub fn start() -> Result<(), String> {
     // One starter at a time, or the app and the guard would each launch a 1 GB copy.
     let lock = File::create(store::data_dir().join("clamav.lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    // Its own temp folder: in the Windows one, the guard would scan everything ClamAV unpacks.
+    let temp = dir().join("temp");
     // It accepts connections but does not answer while it reloads definitions.
     if connect(Duration::from_secs(1)).is_ok() {
+        clear_temp(&temp, LEFTOVER);
         return match command(b"zPING\0", Duration::from_secs(120)) {
             Ok(r) if r == "PONG" => Ok(()),
             _ => Err("ClamAV is running but not answering".into()),
         };
     }
-    // Its own temp folder: in the Windows one, the guard would scan everything ClamAV unpacks.
-    let temp = dir().join("temp");
-    let _ = fs::remove_dir_all(&temp);
-    fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+    // Also after a crash, which is when scans leave the most behind.
+    prepare_temp(&temp).map_err(|e| format!("its temp folder could not be closed to other users: {e}"))?;
     let conf = format!(
         "DatabaseDirectory \"{}\"\nTCPSocket {PORT}\nTCPAddr 127.0.0.1\nStreamMaxLength 130M\nMaxScanSize 400M\n\
          MaxFileSize 130M\nConcurrentDatabaseReload no\nForeground yes\n\
@@ -195,6 +217,34 @@ fn parse(reply: &str) -> io::Result<Option<(String, Level)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    #[test]
+    fn leftovers_of_interrupted_scans_are_deleted_and_new_ones_are_private() {
+        let temp = std::env::temp_dir().join(format!("holdfast-clam-{}", std::process::id()));
+        fs::create_dir_all(temp.join("scan.1\\inner")).unwrap();
+        fs::write(temp.join("scan.1\\inner\\letter.txt"), "private").unwrap();
+        fs::write(temp.join("old.tmp"), "private").unwrap();
+        fs::write(temp.join("new.tmp"), "being scanned").unwrap();
+        let old = std::time::SystemTime::now() - LEFTOVER * 2;
+        File::options().write(true).open(temp.join("old.tmp")).unwrap().set_modified(old).unwrap();
+
+        clear_temp(&temp, LEFTOVER);
+        assert!(!temp.join("old.tmp").exists(), "left over from a scan that ended long ago");
+        assert!(temp.join("new.tmp").exists() && temp.join("scan.1").exists(), "a running scan keeps its files");
+
+        prepare_temp(&temp).unwrap();
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0, "nothing survives a start");
+        let folder = vpn::security(&temp, DACL_SECURITY_INFORMATION).unwrap();
+        assert!(folder.starts_with("D:P") && folder.matches('(').count() == 3, "{folder}");
+        fs::write(temp.join("unpacked.txt"), "private").unwrap();
+        let file = vpn::security(&temp.join("unpacked.txt"), DACL_SECURITY_INFORMATION).unwrap();
+        assert_eq!(file.matches('(').count(), 3, "{file}");
+        fs::remove_dir_all(&temp).unwrap();
+        prepare_temp(&temp).unwrap();
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
     #[test]
     fn replies() {
         // Reply formats from the clamd manual.

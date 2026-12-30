@@ -2,13 +2,20 @@
 //! It turns a configuration file into a Windows service: https://github.com/WireGuard/wireguard-windows/blob/master/docs/enterprise.md
 use crate::{service, store, win};
 use std::ffi::{c_void, OsStr};
+use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+};
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
@@ -21,7 +28,7 @@ unsafe extern "system" {
 
 const TOKEN_QUERY: u32 = 0x0008;
 
-/// WireGuard names the tunnel after its file, `holdfast.conf`.
+/// WireGuard names the tunnel after its file, `holdfast.conf.dpapi`.
 const NAME: &str = "holdfast";
 const SERVICE: &str = "WireGuardTunnel$holdfast";
 const ELEVATED: &str = "--elevated";
@@ -147,13 +154,19 @@ fn work(args: &[&str]) -> io::Result<()> {
     match args {
         ["import", file] => {
             let text = read_config(Path::new(file)).map_err(io::Error::other)?.0;
-            save_config(&config_path().map_err(io::Error::other)?, &text)
+            save_config(&config_path().map_err(io::Error::other)?, &text)?;
+            protect_stored();
+            Ok(())
         }
         ["connect"] => {
             connect(&config_path().map_err(io::Error::other)?, run_wireguard, tunnel_state, pause, log)?;
             wait_for_server(handshake, run_wireguard, tunnel_state, pause, log)
         }
-        ["disconnect"] => turn_off(run_wireguard, tunnel_state, pause),
+        ["disconnect"] => {
+            turn_off(run_wireguard, tunnel_state, pause)?;
+            protect_stored();
+            Ok(())
+        }
         _ => Err(io::Error::other(USAGE)),
     }
 }
@@ -202,7 +215,88 @@ fn save_config(path: &Path, text: &str) -> io::Result<()> {
     lock_folder(dir)?;
     // After locking, when nobody else can take the folder over any more.
     check_owner(dir, NOT_SAVED)?;
-    store::write_atomic(path, text.as_bytes())
+    write_config(path, text)
+}
+
+fn write_config(path: &Path, text: &str) -> io::Result<()> {
+    store::write_atomic(path, &protect(text.as_bytes())?)
+}
+
+/// Where older versions kept the configuration in plain text: the same name without `.dpapi`.
+fn unprotected(config: &Path) -> PathBuf {
+    config.with_extension("")
+}
+
+/// Makes sure that the stored configuration is encrypted and intact, before WireGuard gets to see it.
+fn ready(config: &Path) -> io::Result<()> {
+    let old = unprotected(config);
+    let has_old = old.try_exists()?;
+    if has_old && !config.try_exists()? {
+        write_config(config, &read_config(&old).map_err(io::Error::other)?.0)?;
+    }
+    let text = String::from_utf8(unprotect(&std::fs::read(config)?)?);
+    if !text.is_ok_and(|t| check_config(&t).is_ok()) {
+        return Err(io::Error::other("the stored VPN configuration is damaged, so it was not used. Import it again"));
+    }
+    // Last, when the encrypted copy is known to work.
+    if has_old { std::fs::remove_file(old) } else { Ok(()) }
+}
+
+/// Encrypts a configuration that an older version stored in plain text. Needs administrator rights.
+/// While a tunnel is installed the file stays, because Windows starts the tunnel from it.
+pub fn protect_stored() {
+    let result = config_path().map_err(io::Error::other).and_then(|config| {
+        if !unprotected(&config).try_exists()? || tunnel_state()?.is_some() {
+            return Ok(());
+        }
+        check_owner(config.parent().unwrap(), "the configuration was not encrypted. Delete that folder as administrator and import again")?;
+        ready(&config)
+    });
+    if let Err(e) = result {
+        store::log_event("warning", format!("The VPN's private key is still stored without encryption: {}", plain(&e)));
+    }
+}
+
+fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() }
+}
+
+/// Copies what Windows returned and frees it.
+/// SAFETY: `out` must come from a DPAPI call that succeeded.
+unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    unsafe {
+        let data = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        data
+    }
+}
+
+/// The format of WireGuard's own `.conf.dpapi` files, which carry the tunnel's name as description.
+/// For this PC rather than this user, because the tunnel reads it as SYSTEM. The folder keeps other users out.
+fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let flags = CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE;
+    // SAFETY: the input and the name outlive the call, and Windows allocates the output.
+    unsafe {
+        if CryptProtectData(&blob(data), win::wide(NAME).as_ptr(), null(), null(), null(), flags, &mut out) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(take(out))
+    }
+}
+
+fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: the input outlives the call, and Windows allocates the output.
+    unsafe {
+        if CryptUnprotectData(&blob(data), null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::other(format!(
+                "the stored VPN configuration is damaged or was made on another PC, so it was not used. Import it again ({e})"
+            )));
+        }
+        Ok(take(out))
+    }
 }
 
 /// WireGuard runs the configuration as SYSTEM, so its folder must still belong to Windows.
@@ -214,6 +308,10 @@ fn connect(
     log: impl Fn(String),
 ) -> io::Result<()> {
     check_owner(config.parent().unwrap(), NOT_TURNED_ON)?;
+    // A tunnel that is already starting has read its file.
+    if matches!(state()?, None | Some(SERVICE_STOPPED)) {
+        ready(config)?;
+    }
     turn_on(config, run, state, pause, log)
 }
 
@@ -375,7 +473,7 @@ fn client_dir() -> Result<PathBuf, String> {
 
 fn config_path() -> Result<PathBuf, String> {
     let programs = win::known_folder(&FOLDERID_ProgramFiles).map_err(|e| e.to_string())?;
-    Ok(programs.join("Holdfast").join("vpn").join(format!("{NAME}.conf")))
+    Ok(programs.join("Holdfast").join("vpn").join(format!("{NAME}.conf.dpapi")))
 }
 
 fn find_client(dir: &Path) -> Result<(), String> {
@@ -389,7 +487,8 @@ fn find_client(dir: &Path) -> Result<(), String> {
 
 /// A normal user may not look inside the folder. Windows then answers "access denied" only for a file that exists.
 fn is_imported(config: &Path) -> bool {
-    config.try_exists().unwrap_or_else(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    let exists = |p: &Path| p.try_exists().unwrap_or_else(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    exists(config) || exists(&unprotected(config))
 }
 
 fn run_client(exe: &str, args: &[&OsStr]) -> io::Result<String> {
@@ -514,6 +613,37 @@ fn lock_folder(dir: &Path) -> io::Result<()> {
     Err(io::Error::other("the VPN folder could not be closed to other users, so the configuration was not saved"))
 }
 
+/// Leaves an open file or folder to Windows, administrators and the current user, whatever its parent folder allows.
+/// The handle needs WRITE_DAC and FILE_READ_ATTRIBUTES.
+pub fn make_private(file: &File) -> io::Result<()> {
+    let user = current_user_owner();
+    let user = user.strip_prefix("O:").ok_or_else(|| io::Error::other("Windows did not say who the current user is"))?;
+    let inherit = if file.metadata()?.is_dir() { "OICI" } else { "" };
+    let list: String = ["SY", "BA", user].map(|who| format!("(A;{inherit};FA;;;{who})")).concat();
+    let text = win::wide(format!("D:P{list}"));
+    let mut descriptor = null_mut();
+    // SAFETY: the text and the handle outlive the calls, and the descriptor is freed after its last use.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, descriptor);
+        let error = io::Error::last_os_error();
+        LocalFree(descriptor);
+        if ok == 0 { Err(error) } else { Ok(()) }
+    }
+}
+
+/// Opens a folder itself, never what a link leads to, to look at or change its permissions.
+pub fn open_folder(dir: &Path, access: u32) -> io::Result<File> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    File::options().access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | access).custom_flags(flags).open(dir)
+}
+
+pub fn make_folder_private(dir: &Path) -> io::Result<()> {
+    make_private(&open_folder(dir, WRITE_DAC)?)
+}
+
 /// Windows may add flags of its own between `D:P` and the list.
 fn is_locked(permissions: &str) -> bool {
     permissions.starts_with("D:P") && permissions.split_once('(').map(|p| p.1) == LOCKED.split_once('(').map(|p| p.1)
@@ -583,7 +713,7 @@ unsafe fn wcslen(s: *const u16) -> usize {
 }
 
 /// The folder's owner or permissions, whichever `part` asks for, in the notation of `LOCKED`.
-fn security(dir: &Path, part: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
+pub fn security(dir: &Path, part: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     let (mut descriptor, mut text, mut len) = (null_mut(), null_mut(), 0);
     // SAFETY: Windows allocates both results; the text has `len` characters, and both are freed after their last use.
     unsafe {
@@ -1267,11 +1397,68 @@ mod tests {
 
         let own = std::env::temp_dir().join(format!("holdfast vpn owner {}", std::process::id()));
         std::fs::create_dir_all(&own).unwrap();
-        let (result, ran, _) = play_failing(&[None, Some(SERVICE_RUNNING)], "", |run, state, log| {
-            connect(&own.join("holdfast.conf"), run, state, || {}, log)
+        let stored = own.join("holdfast.conf.dpapi");
+        write_config(&stored, &config()).unwrap();
+        let (result, ran, _) = play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| {
+            connect(&stored, run, state, || {}, log)
         });
         std::fs::remove_dir_all(&own).unwrap();
         assert!(result.is_ok() && ran.len() == 1, "a trusted folder still connects");
+    }
+
+    #[test]
+    fn a_plain_configuration_is_encrypted_before_it_is_used() {
+        let dir = std::env::temp_dir().join(format!("holdfast vpn migrate {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stored, old) = (dir.join("holdfast.conf.dpapi"), dir.join("holdfast.conf"));
+        std::fs::write(&old, config()).unwrap();
+        assert!(is_imported(&stored), "an older configuration still counts as set up");
+        let turn_on = || {
+            play_failing(&[None, None, Some(SERVICE_RUNNING)], "", |run, state, log| connect(&stored, run, state, || {}, log))
+        };
+        let (result, ran, _) = turn_on();
+        result.unwrap();
+        assert_eq!(ran, [format!("/installtunnelservice {}", stored.display())], "WireGuard gets the encrypted file");
+        assert!(!old.exists(), "the plain copy is gone");
+        let data = std::fs::read(&stored).unwrap();
+        assert!(!data.windows(8).any(|w| key().as_bytes().windows(8).any(|k| k == w)), "no part of the key is readable");
+        assert_eq!(unprotect(&data).unwrap(), config().into_bytes(), "nothing is lost");
+        assert!(turn_on().0.is_ok(), "and again without a plain copy");
+
+        // A crash after encrypting leaves both.
+        std::fs::write(&old, config()).unwrap();
+        assert!(turn_on().0.is_ok() && !old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_configuration_never_reaches_wireguard() {
+        let dir = std::env::temp_dir().join(format!("holdfast vpn damaged {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stored, old) = (dir.join("holdfast.conf.dpapi"), dir.join("holdfast.conf"));
+        let good = protect(config().as_bytes()).unwrap();
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let bad_key = config().replacen(&key(), &key()[1..], 1);
+        let half = good[..good.len() / 2].to_vec();
+        for data in [flipped, half, Vec::new(), config().into_bytes(), protect(bad_key.as_bytes()).unwrap(), protect(b"\xff").unwrap()] {
+            std::fs::write(&stored, &data).unwrap();
+            std::fs::write(&old, config()).unwrap();
+            for state in [None, Some(SERVICE_STOPPED)] {
+                let (result, ran, logged) =
+                    play_failing(&[state, state, Some(SERVICE_RUNNING)], "", |run, state, log| connect(&stored, run, state, || {}, log));
+                let told = result.unwrap_err().to_string();
+                assert!(told.contains("damaged") && told.contains("Import it again"), "{told}");
+                assert!(!told.contains(&key()[1..9]) && logged.is_empty(), "{told}");
+                assert!(ran.is_empty(), "{ran:?}");
+            }
+            assert!(old.exists() && std::fs::read(&stored).unwrap() == data, "nothing is deleted or replaced");
+        }
+        // The same for a plain one from an older version.
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&old, &bad_key).unwrap();
+        assert!(ready(&stored).is_err() && old.exists() && !stored.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

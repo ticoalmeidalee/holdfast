@@ -1,13 +1,19 @@
 //! Ransomware rollback using Windows Volume Shadow Copies.
 //! Lists snapshots, creates new ones (elevated), and restores files or folders safely and reversibly.
-use crate::{guard, service, store, win};
+use crate::{guard, service, store, vpn, win};
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_GEN_FAILURE};
-use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_GEN_FAILURE, GENERIC_WRITE};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION, SetKernelObjectSecurity,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_READ_ATTRIBUTES, REPLACEFILE_WRITE_THROUGH, ReplaceFileW, WRITE_DAC, WRITE_OWNER,
+};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
@@ -288,6 +294,7 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
     if !meta.is_dir() {
         return Err("snapshot target is neither a file nor a directory".into());
     }
+    let mut created = Vec::new();
     // Create and validate the destination root before walking children so deleted/empty roots restore cleanly.
     match fs::symlink_metadata(dest) {
         Ok(m) if is_reparse_or_symlink(&m) || !m.is_dir() => {
@@ -295,7 +302,9 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dest).map_err(|err| format!("could not create {}: {err}", dest.display()))?;
+            let made = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| create_private_dir(dest));
+            made.map_err(|err| format!("could not create {}: {err}", dest.display()))?;
+            created.push((source.to_path_buf(), dest.to_path_buf()));
         }
         Err(e) => return Err(format!("could not inspect {}: {e}", dest.display())),
     }
@@ -332,11 +341,12 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if let Err(err) = fs::create_dir(&out) {
+                    if let Err(err) = create_private_dir(&out) {
                         summary.errors.push(format!("could not create {}: {err}", out.display()));
                         walker.skip_current_dir();
                         continue;
                     }
+                    created.push((path.to_path_buf(), out));
                 }
                 Err(e) => {
                     summary.errors.push(format!("could not inspect {}: {e}", out.display()));
@@ -356,7 +366,40 @@ pub fn restore_from_source(source: &Path, dest: &Path) -> Result<RestoreSummary,
             }
         }
     }
+    // Last, because the original permissions may not allow adding files.
+    for (from, to) in created {
+        let copied = vpn::open_folder(&from, 0)
+            .and_then(|from| copy_permissions(&from, &vpn::open_folder(&to, WRITE_DAC | WRITE_OWNER)?));
+        if let Err(e) = copied {
+            summary.errors.push(format!("{} was restored, but only you and administrators can open it: {e}", to.display()));
+        }
+    }
     Ok(summary)
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    vpn::make_folder_private(dir)
+}
+
+/// Gives `to` exactly the permissions of `from`, not those of the folder it is in, which may let more people in.
+fn copy_permissions(from: &File, to: &File) -> io::Result<()> {
+    let parts = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
+    let mut len = 0;
+    // SAFETY: the buffer is as large as Windows asked for and aligned for pointers, and both handles outlive the calls.
+    unsafe {
+        GetKernelObjectSecurity(from.as_raw_handle(), parts, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let descriptor = buf.as_mut_ptr().cast();
+        if GetKernelObjectSecurity(from.as_raw_handle(), parts, descriptor, len, &mut len) == 0
+            || SetKernelObjectSecurity(to.as_raw_handle(), DACL_SECURITY_INFORMATION, descriptor) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Only a backup operator may name another owner. The permissions above hold either way.
+        SetKernelObjectSecurity(to.as_raw_handle(), OWNER_SECURITY_INFORMATION, descriptor);
+    }
+    Ok(())
 }
 
 fn files_identical(a: &Path, b: &Path) -> io::Result<bool> {
@@ -399,27 +442,36 @@ fn next_backup_path(dest: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many existing backup revisions"))
 }
 
-/// Streams `source` into an exclusive temp file beside `dest`, then either atomically replaces `dest` via
-/// `ReplaceFileW` (preserving NTFS ACLs/metadata and moving the live file + alternate streams intact to `backup`)
-/// or renames into place when `dest` did not exist.
-fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> io::Result<()> {
+/// An empty file beside `dest` that other users cannot open, not even in the moment before its permissions are set.
+fn create_temp(dest: &Path) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let mut created = None;
+    let access = GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC | WRITE_OWNER;
     for attempt in 0..32u32 {
         let tmp = dest.with_extension(format!("hf-restore-{pid}-{nanos:09x}-{attempt}"));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match OpenOptions::new().write(true).create_new(true).access_mode(access).share_mode(0).open(&tmp) {
             Ok(f) => {
-                created = Some((tmp, f));
-                break;
+                if let Err(e) = vpn::make_private(&f) {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok((tmp, f));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
-    let (tmp, mut out) = created.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "could not create restore temp file"))?;
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create restore temp file"))
+}
+
+/// Streams `source` into a private temp file beside `dest`, then either atomically replaces `dest` via
+/// `ReplaceFileW` (preserving NTFS ACLs/metadata and moving the live file + alternate streams intact to `backup`)
+/// or, when `dest` did not exist, renames into place with the permissions the file had in the snapshot.
+fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> io::Result<()> {
+    let (tmp, mut out) = create_temp(dest)?;
     let res = (|| {
         let mut inp = File::open(source)?;
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -431,6 +483,9 @@ fn stream_replace_atomic(source: &Path, dest: &Path, backup: Option<&Path>) -> i
             out.write_all(&buf[..n])?;
         }
         out.sync_all()?;
+        if backup.is_none() {
+            copy_permissions(&inp, &out)?;
+        }
         drop(out);
         if let Some(backup_path) = backup {
             let dst_w = win::wide(dest);
@@ -634,5 +689,74 @@ mod tests {
         assert!(res2.errors.is_empty());
         assert!(deleted_root.join("leaf").is_dir());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn permissions(path: &Path) -> String {
+        vpn::security(path, DACL_SECURITY_INFORMATION).unwrap()
+    }
+
+    /// A folder that everyone may read, and one below it that only this user and Windows may.
+    fn open_and_private(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("holdfast-rollback-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let private = root.join("private");
+        fs::create_dir_all(&private).unwrap();
+        let grant = win::hidden(win::system32("icacls.exe")).arg(&root).args(["/grant", "*S-1-1-0:(OI)(CI)R"]).output().unwrap();
+        assert!(grant.status.success());
+        vpn::make_folder_private(&private).unwrap();
+        (root, private)
+    }
+
+    const EVERYONE: &str = ";;;WD)";
+
+    #[test]
+    fn temp_files_are_closed_to_others_before_they_hold_anything() {
+        let (root, _) = open_and_private("temp");
+        fs::write(root.join("ordinary.txt"), "x").unwrap();
+        assert!(permissions(&root.join("ordinary.txt")).contains(EVERYONE), "the folder does let everyone in");
+        let (tmp, file) = create_temp(&root.join("report.txt")).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        let sddl = permissions(&tmp);
+        assert!(sddl.starts_with("D:P") && sddl.matches('(').count() == 3 && !sddl.contains(EVERYONE), "{sddl}");
+        assert!(File::open(&tmp).is_err(), "nobody else can open it while it is written");
+        drop(file);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restored_files_keep_their_own_permissions() {
+        let (root, snap) = open_and_private("permissions");
+        fs::create_dir(snap.join("sub")).unwrap();
+        fs::write(snap.join("inherits.txt"), "secret").unwrap();
+        fs::write(snap.join("sub\\own.txt"), "secret").unwrap();
+        vpn::make_private(&OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC).open(snap.join("sub\\own.txt")).unwrap()).unwrap();
+
+        // Deleted since, so there is nothing to take the permissions from but the snapshot.
+        let live = root.join("live");
+        assert_eq!(restore_from_source(&snap, &live).unwrap(), RestoreSummary { restored: 2, ..Default::default() });
+        let entries = |sddl: String| sddl[sddl.find('(').unwrap()..].to_owned();
+        for name in ["", "sub", "inherits.txt", "sub\\own.txt"] {
+            let (was, is) = (permissions(&snap.join(name)), permissions(&live.join(name)));
+            assert!(!is.contains(EVERYONE), "{name}: {is}");
+            assert_eq!(entries(was).replace("ID", ""), entries(is).replace("ID", ""), "{name}");
+        }
+        assert_eq!(fs::read(live.join("inherits.txt")).unwrap(), b"secret");
+
+        // Still there: it keeps the permissions it has now, and so does the backup.
+        fs::write(snap.join("changed.txt"), "original").unwrap();
+        let changed = live.join("changed.txt");
+        fs::write(&changed, "encrypted").unwrap();
+        vpn::make_private(&OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC).open(&changed).unwrap()).unwrap();
+        let before = entries(permissions(&changed));
+        restore_from_source(&snap.join("changed.txt"), &changed).unwrap();
+        assert_eq!(fs::read(&changed).unwrap(), b"original");
+        assert_eq!(entries(permissions(&changed)), before);
+        assert_eq!(entries(permissions(&live.join("changed.txt.holdfast-prev"))), before);
+
+        // One that everyone could read stays that way.
+        fs::write(root.join("shared.txt"), "shared").unwrap();
+        restore_from_source(&root.join("shared.txt"), &live.join("shared.txt")).unwrap();
+        assert!(permissions(&live.join("shared.txt")).contains(EVERYONE));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
