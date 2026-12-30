@@ -1,0 +1,21 @@
+name: macOS build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Build holdfast-core universal libraries
+        run: sh apple/build-core.sh
+      - name: Build the Holdfast app (unsigned)
+        run: |
+          xcodebuild -project apple/Holdfast.xcodeproj -scheme Holdfast \
+            -configuration Release -destination 'generic/platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO build
