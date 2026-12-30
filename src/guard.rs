@@ -14,7 +14,6 @@ use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
 #[path = "ransom.rs"]
 pub mod ransom;
 #[path = "script.rs"]
-#[allow(dead_code)] // `redact` is unused now that no part of a command line is logged.
 mod script;
 
 const SHARING_VIOLATION: i32 = 32;
