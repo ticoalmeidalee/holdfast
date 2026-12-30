@@ -71,6 +71,8 @@ Run `holdfast update` first, then drop a harmless test marker into a watched fol
 
 The file should vanish into quarantine and appear in `holdfast quarantine` (or the **Quarantine** tab in the UI). Restore it with `holdfast restore <id>` to put it back and trust that exact content.
 
+The Windows service quarantines into its own store that only `SYSTEM` can open. As administrator, `holdfast quarantine --service` lists it and `holdfast restore --service <id>` (or `--all`) puts entries back; this works before or after the service is uninstalled.
+
 > **Caveat:** Built-in test rules detect this harmless marker even when the malware rule pack is missing. A marker test verifies the quarantine workflow only; it does not measure real-world malware detection coverage.
 
 ## Architecture

@@ -1739,7 +1739,7 @@ function Invoke-Stage2FirewallChecks {
                     -FinalState 'Disposable .exe quarantined'
                 Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Restore from the SYSTEM store' -Mode Manual -Status MANUAL `
                     -Expected 'Restore removes both firewall rules' `
-                    -Actual 'The SYSTEM quarantine store is DPAPI-protected under the service account and an elevated administrator cannot decrypt it. Re-run this step as SYSTEM (scheduled task or psexec -s).' `
+                    -Actual 'The SYSTEM quarantine store is DPAPI-protected under the service account. As administrator run "holdfast quarantine --service" and "holdfast restore --service <id>" (or --all); they run the recovery as SYSTEM via a one-off scheduled task.' `
                     -FinalState 'Manual'
             } else {
                 Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Guard add (in+out), list & restore removal' -Mode Automated `
