@@ -36,7 +36,16 @@ lipo -create \
     -output "$OUT/iphonesimulator/libholdfast_core.a"
 
 for lib in "$OUT/macosx/libholdfast_core.a" "$OUT/iphoneos/libholdfast_core.a" "$OUT/iphonesimulator/libholdfast_core.a"; do
-    nm -g "$lib" | grep -q '_hf_check'
+    if nm -g "$lib" 2>/dev/null | grep -Fq '_hf_check'; then
+        continue
+    fi
+    # Apple's nm can abort on object files from newer Rust/LLVM toolchains
+    # (e.g. "Unknown attribute kind"). Fall back to scanning raw bytes via stdin
+    # so strings does not invoke Mach-O/bitcode object parsing.
+    if ! LC_ALL=C strings -a < "$lib" | LC_ALL=C grep -Fqx '_hf_check'; then
+        echo "Error: symbol _hf_check not found in $lib" >&2
+        exit 1
+    fi
 done
 
 echo "Built universal holdfast-core static libraries in $OUT"
