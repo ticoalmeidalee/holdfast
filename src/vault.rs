@@ -1,8 +1,26 @@
-//! Passwords kept on this PC in one encrypted file: magic, salt, nonce, AES-256-GCM ciphertext, tag.
+//! Passwords kept on this PC in one encrypted file. Version 2, in file order:
+//!
+//! | bytes | what |
+//! |---|---|
+//! | 8 + 16 + 12 | magic, salt, nonce |
+//! | 1184 + 1088 | ML-KEM-768 public key and ciphertext |
+//! | 32 + 32 | X25519 public key and one-time public key |
+//! | 96 + 16 | X25519 private key and ML-KEM seed, sealed with a key made from the passphrase |
+//! | 32 + 16 | data key, sealed with a key made from both shared secrets and the passphrase |
+//! | rest + 16 | the entries as JSON, sealed with the data key |
+//!
+//! Every seal is AES-256-GCM and also covers all bytes before it. Each save makes all keys anew, so each key encrypts
+//! once and they can share the nonce. The passphrase is part of the second key because the public keys sit in the
+//! same file: without it, breaking both key exchanges would open the vault without the passphrase.
+//! The private keys are in the file too, so the passphrase alone still opens everything: against a guessed or leaked
+//! passphrase version 2 is no stronger than version 1, whose AES-256 was not open to a known quantum attack either.
+//! Version 1 had only the header and the entries, sealed with the passphrase key. It is still read, never written.
 use crate::store;
+use ml_kem::{Decapsulate, Encapsulate, KeyExport, ml_kem_768};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -12,14 +30,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, FILE_TYPE_PIPE, FileNameInfo, GetFileInformationByHandleEx, GetFileType,
 };
 use windows_sys::Win32::System::Console::*;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 /// The version digit also stands for the iteration count, so a tampered file cannot choose a weaker or endless one.
-const MAGIC: &[u8; 8] = b"HFVAULT1";
+const MAGIC: &[u8; 8] = b"HFVAULT2";
+const MAGIC_V1: &[u8; 8] = b"HFVAULT1";
 const ITERATIONS: u64 = 600_000;
 const SALT: usize = 16;
 const NONCE: usize = 12;
 const TAG: usize = 16;
 const HEADER: usize = MAGIC.len() + SALT + NONCE;
+const KEY: usize = 32;
+const KEM_PUBLIC: usize = 1184;
+const KEM_CIPHERTEXT: usize = 1088;
+const KEM_SEED: usize = 64;
+/// Where the sealed private keys, the sealed data key and the sealed entries of a version 2 file start.
+const PRIVATE_AT: usize = HEADER + KEM_PUBLIC + KEM_CIPHERTEXT + 2 * KEY;
+const DATA_KEY_AT: usize = PRIVATE_AT + KEY + KEM_SEED + TAG;
+const DATA_AT: usize = DATA_KEY_AT + KEY + TAG;
+const DAMAGED: &str = "the vault file is damaged or not a Holdfast vault";
 const MIN_MASTER: usize = 10;
 const MASTER_VARIABLE: &str = "HOLDFAST_VAULT_PASS";
 const CLASSES: [&str; 4] =
@@ -196,32 +225,111 @@ fn seal(master: &str, data: &VaultData, iterations: u64) -> Result<Vec<u8>, Stri
     let mut file = MAGIC.to_vec();
     file.extend(random::<SALT>()?);
     file.extend(random::<NONCE>()?);
-    file.resize(HEADER + plain.0.len(), 0);
-    let (header, sealed) = file.split_at_mut(HEADER);
-    let (salt, nonce) = header[MAGIC.len()..].split_at(SALT);
-    let key = derive(master, salt, iterations)?;
-    let mut tag = [0; TAG];
-    if !crypt(true, &key, nonce, header, &mut tag, &plain.0, sealed)? {
-        return Err("Windows could not encrypt the vault".into());
-    }
-    file.extend(tag);
+    let pass = derive(master, &file[MAGIC.len()..][..SALT], iterations)?;
+
+    let private = random_secret(KEY + KEM_SEED)?;
+    let (x_private, kem_private) = private_keys(&private)?;
+    let one_time = StaticSecret::from(<[u8; KEY]>::try_from(&random_secret(KEY)?.0[..]).unwrap());
+    let x_public = PublicKey::from(&x_private);
+    let (kem_ciphertext, mut kem_shared) = kem_private.encapsulation_key().encapsulate();
+    let wrap = wrap_key(&pass, &kem_shared, one_time.diffie_hellman(&x_public).as_bytes());
+    wipe(&mut kem_shared);
+    let wrap = wrap?;
+    file.extend_from_slice(&kem_private.encapsulation_key().to_bytes());
+    file.extend_from_slice(&kem_ciphertext);
+    file.extend(x_public.as_bytes());
+    file.extend(PublicKey::from(&one_time).as_bytes());
+    append_sealed(&mut file, &mac(&pass, &[b"private keys"])?, &private.0)?;
+
+    let data_key = random_secret(KEY)?;
+    append_sealed(&mut file, &wrap, &data_key.0)?;
+    append_sealed(&mut file, &data_key, &plain.0)?;
     Ok(file)
 }
 
 fn open(master: &str, file: &[u8], iterations: u64) -> Result<VaultData, String> {
-    if file.len() < HEADER + TAG || !file.starts_with(MAGIC) {
-        return Err("the vault file is damaged or not a Holdfast vault".into());
+    let start = match file.get(..MAGIC.len()) {
+        Some(m) if m == MAGIC => DATA_AT,
+        Some(m) if m == MAGIC_V1 => HEADER,
+        _ => return Err(DAMAGED.into()),
+    };
+    if file.len() < start + TAG {
+        return Err(DAMAGED.into());
     }
-    let (header, rest) = file.split_at(HEADER);
-    let (sealed, tag) = rest.split_at(rest.len() - TAG);
-    let (salt, nonce) = header[MAGIC.len()..].split_at(SALT);
-    let key = derive(master, salt, iterations)?;
-    let mut plain = Secret(vec![0; sealed.len()]);
-    if !crypt(false, &key, nonce, header, &mut tag.try_into().unwrap(), sealed, &mut plain.0)? {
-        return Err("wrong master passphrase, or the vault file is damaged".into());
+    let mut key = derive(master, &file[MAGIC.len()..][..SALT], iterations)?;
+    if start == DATA_AT {
+        key = data_key(&key, file)?;
     }
+    let plain = unseal(file, start..file.len(), &key)?;
     // The parser's own message could quote what it read.
     serde_json::from_slice(&plain.0).map_err(|_| "the vault holds data this version cannot read".into())
+}
+
+/// The key of a version 2 file's entries. `file` must reach past `DATA_AT`.
+fn data_key(pass: &Secret, file: &[u8]) -> Result<Secret, String> {
+    let private = unseal(file, PRIVATE_AT..DATA_KEY_AT, &mac(pass, &[b"private keys"])?)?;
+    let (x_private, kem_private) = private_keys(&private)?;
+    let kem_ciphertext = file[HEADER + KEM_PUBLIC..][..KEM_CIPHERTEXT].try_into().map_err(|_| DAMAGED)?;
+    let one_time: [u8; KEY] = file[PRIVATE_AT - KEY..PRIVATE_AT].try_into().unwrap();
+    // A wrong ciphertext gives a random secret instead of an error, and the seal below then refuses it.
+    let mut kem_shared = kem_private.decapsulate(&kem_ciphertext);
+    let wrap = wrap_key(pass, &kem_shared, x_private.diffie_hellman(&PublicKey::from(one_time)).as_bytes());
+    wipe(&mut kem_shared);
+    unseal(file, DATA_KEY_AT..DATA_AT, &wrap?)
+}
+
+fn private_keys(private: &Secret) -> Result<(StaticSecret, ml_kem_768::DecapsulationKey), String> {
+    let (x, seed) = private.0.split_at(KEY);
+    let mut x: [u8; KEY] = x.try_into().map_err(|_| DAMAGED)?;
+    let mut seed: ml_kem::Seed = seed.try_into().map_err(|_| DAMAGED)?;
+    let keys = (StaticSecret::from(x), ml_kem_768::DecapsulationKey::from_seed(seed));
+    wipe(&mut x);
+    wipe(&mut seed);
+    Ok(keys)
+}
+
+/// Never weaker than the passphrase key alone, even if both key exchanges are broken.
+fn wrap_key(pass: &Secret, kem_shared: &[u8], x_shared: &[u8]) -> Result<Secret, String> {
+    mac(pass, &[b"data key", kem_shared, x_shared])
+}
+
+/// HMAC-SHA256 of the joined parts. Callers keep every part but the first at a fixed length.
+fn mac(key: &Secret, parts: &[&[u8]]) -> Result<Secret, String> {
+    let (input, mut out) = (Secret(parts.concat()), Secret(vec![0; KEY]));
+    // SAFETY: every pointer comes with the length of the buffer it points into.
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_HMAC_SHA256_ALG_HANDLE,
+            key.0.as_ptr(), size(&key.0)?,
+            input.0.as_ptr(), size(&input.0)?,
+            out.0.as_mut_ptr(), KEY as u32,
+        )
+    };
+    if status == 0 { Ok(out) } else { Err(format!("Windows could not derive a vault key ({status:#x})")) }
+}
+
+/// Encrypts `plain` onto the end of the file, bound to everything already in it.
+fn append_sealed(file: &mut Vec<u8>, key: &Secret, plain: &[u8]) -> Result<(), String> {
+    let start = file.len();
+    file.resize(start + plain.len(), 0);
+    let (before, sealed) = file.split_at_mut(start);
+    let mut tag = [0; TAG];
+    if !crypt(true, key, &before[HEADER - NONCE..HEADER], before, &mut tag, plain, sealed)? {
+        return Err("Windows could not encrypt the vault".into());
+    }
+    file.extend(tag);
+    Ok(())
+}
+
+/// Reverses `append_sealed`. `part` includes the tag.
+fn unseal(file: &[u8], part: Range<usize>, key: &Secret) -> Result<Secret, String> {
+    let (before, sealed) = (&file[..part.start], &file[part.start..part.end - TAG]);
+    let mut tag = file[part.end - TAG..part.end].try_into().unwrap();
+    let mut plain = Secret(vec![0; sealed.len()]);
+    if !crypt(false, key, &before[HEADER - NONCE..HEADER], before, &mut tag, sealed, &mut plain.0)? {
+        return Err("wrong master passphrase, or the vault file is damaged".into());
+    }
+    Ok(plain)
 }
 
 fn derive(master: &str, salt: &[u8], iterations: u64) -> Result<Secret, String> {
@@ -278,9 +386,20 @@ fn size(bytes: &[u8]) -> Result<u32, String> {
 
 fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
-    // SAFETY: the pointer and length describe the local array.
-    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), N as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    if status == 0 { Ok(bytes) } else { Err(format!("Windows could not supply random data ({status:#x})")) }
+    fill_random(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn random_secret(len: usize) -> Result<Secret, String> {
+    let mut secret = Secret(vec![0; len]);
+    fill_random(&mut secret.0)?;
+    Ok(secret)
+}
+
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    // SAFETY: the pointer and length describe the slice.
+    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), size(bytes)?, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status == 0 { Ok(()) } else { Err(format!("Windows could not supply random data ({status:#x})")) }
 }
 
 /// Always holds an uppercase letter, a lowercase letter, a digit and a symbol. The length is kept within 12 to 128.
@@ -843,5 +962,123 @@ mod tests {
         assert!(!should_restore_std_handle(valid, 0));
         assert!(!should_restore_std_handle(std::ptr::null_mut(), FILE_TYPE_PIPE));
         assert!(!should_restore_std_handle(INVALID_HANDLE_VALUE, FILE_TYPE_DISK));
+    }
+
+    /// `sample()` sealed by the last version that wrote HFVAULT1, so reading old files is not only tested against ourselves.
+    const V1_FILE: &str = "48465641554c543123310b8e35f6d53aba5125ae386153e25965d5f5e066af844568ba3f3517d65f8bf96a0c5ea933db700d11e4d4cc7e822765ae0588fc0cfa8422a07f82e14cec9b70bd643a1901211a30144fa87f78220beb48eec1f9bd477133638dfb073160f8a64c257727d6bfe834525a53302a5c22095f5cc3921874576972da2cc91bad70267061b84adbbb22f8cab368802d5a819bb45cd43e3d6c43c4883a5a8ed895496cc01896e3a46fb416a0040675ed12df520463fbfc6015dd7367ef1c8f0d7653ca375444e37222a3";
+
+    /// The version 1 writer, kept for tests only: the passphrase key encrypts the data directly.
+    fn seal_v1(data: &VaultData) -> Vec<u8> {
+        let mut file = b"HFVAULT1".to_vec();
+        file.extend(random::<{ SALT + NONCE }>().unwrap());
+        let key = derive(MASTER, &file[8..8 + SALT], FAST).unwrap();
+        let (plain, mut tag) = (json(data).into_bytes(), [0; TAG]);
+        let mut sealed = vec![0; plain.len()];
+        assert!(crypt(true, &key, &file[8 + SALT..], &file, &mut tag, &plain, &mut sealed).unwrap());
+        [file, sealed, tag.to_vec()].concat()
+    }
+
+    fn test_vault(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hf-vault-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("vault.hfv");
+        (dir, file)
+    }
+
+    #[test]
+    fn version_1_vaults_open_and_move_to_version_2_on_save() {
+        let old: Vec<u8> = (0..V1_FILE.len()).step_by(2).map(|i| u8::from_str_radix(&V1_FILE[i..i + 2], 16).unwrap()).collect();
+        let (dir, file) = test_vault("migrate");
+        fs::write(&file, &old).unwrap();
+
+        // Reading alone, or a mistyped passphrase, leaves the old file as it was.
+        assert_eq!(json(&unlock_at(&file, MASTER, FAST).unwrap()), json(&sample()));
+        assert!(unlock_at(&file, "wrong horse battery", FAST).is_err());
+        assert!(delete_entry_at(&file, "wrong horse battery", "1", FAST).is_err());
+        assert_eq!(fs::read(&file).unwrap(), old);
+
+        let mut second = sample().entries.remove(0);
+        second.id = "2".into();
+        let saved = add_entry_at(&file, MASTER, second, FAST).unwrap();
+        assert!(fs::read(&file).unwrap().starts_with(b"HFVAULT2"));
+        assert_eq!(json(&unlock_at(&file, MASTER, FAST).unwrap()), json(&saved));
+        assert_eq!(saved.entries.len(), 2);
+
+        // Version 2 saves again as version 2, and the same data survives a trip through version 1 and back.
+        let saved = delete_entry_at(&file, MASTER, "2", FAST).unwrap();
+        assert!(fs::read(&file).unwrap().starts_with(b"HFVAULT2"));
+        assert_eq!(json(&saved), json(&sample()));
+        fs::write(&file, seal_v1(&saved)).unwrap();
+        assert_eq!(json(&unlock_at(&file, MASTER, FAST).unwrap()), json(&sample()));
+        save_at(&file, MASTER, &saved, FAST).unwrap();
+        assert!(fs::read(&file).unwrap().starts_with(b"HFVAULT2"));
+        assert_eq!(json(&unlock_at(&file, MASTER, FAST).unwrap()), json(&sample()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_2_refuses_a_wrong_passphrase_and_stays_untouched() {
+        let (dir, file) = test_vault("wrong");
+        save_at(&file, MASTER, &sample(), FAST).unwrap();
+        let before = fs::read(&file).unwrap();
+        assert!(before.starts_with(b"HFVAULT2"));
+        for wrong in ["", "wrong horse battery", "correct horse batterz", "correct horse battery "] {
+            assert!(unlock_at(&file, wrong, FAST).is_err(), "{wrong:?}");
+            assert!(add_entry_at(&file, wrong, sample().entries.remove(0), FAST).is_err(), "{wrong:?}");
+            assert!(delete_entry_at(&file, wrong, "1", FAST).is_err(), "{wrong:?}");
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(json(&unlock_at(&file, MASTER, FAST).unwrap()), json(&sample()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_2_with_replaced_key_material_or_data_fails_closed() {
+        let (good, other) = (seal(MASTER, &sample(), FAST).unwrap(), seal(MASTER, &sample(), FAST).unwrap());
+        assert!(good.starts_with(b"HFVAULT2"));
+        let (dir, file) = test_vault("tamper");
+        // Offsets written out, so moving a field without a new version number fails here.
+        let parts = [
+            ("salt", 8..24),
+            ("nonce", 24..36),
+            ("ML-KEM public key", 36..1220),
+            ("ML-KEM ciphertext", 1220..2308),
+            ("X25519 public key", 2308..2340),
+            ("X25519 one-time key", 2340..2372),
+            ("private keys", 2372..2484),
+            ("data key", 2484..2532),
+            ("data", 2532..good.len()),
+        ];
+        for (name, part) in parts {
+            for with in [other[part.clone()].to_vec(), vec![0; part.len()]] {
+                let mut bad = good.clone();
+                bad[part.clone()].copy_from_slice(&with);
+                fs::write(&file, &bad).unwrap();
+                assert!(unlock_at(&file, MASTER, FAST).is_err(), "{name}");
+                assert!(add_entry_at(&file, MASTER, sample().entries.remove(0), FAST).is_err(), "{name}");
+                assert_eq!(fs::read(&file).unwrap(), bad, "{name}");
+            }
+        }
+        // Calling it version 1 does not skip the key hierarchy.
+        let mut downgraded = good.clone();
+        downgraded[7] = b'1';
+        assert!(open(MASTER, &downgraded, FAST).is_err());
+        assert_eq!(json(&open(MASTER, &good, FAST).unwrap()), json(&sample()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// RFC 4231 test case 2 for the HMAC. Then every input has to matter: a hybrid that ignores one is no hybrid.
+    #[test]
+    fn the_data_key_depends_on_both_key_exchanges_and_the_passphrase() {
+        let hmac = mac(&Secret(b"Jefe".to_vec()), &[b"what do ya want ", b"for nothing?"]).unwrap();
+        assert_eq!(store::hex(&hmac.0), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+        let key = |pass, kem, x| wrap_key(&Secret(vec![pass; KEY]), &[kem; KEY], &[x; KEY]).unwrap().0.clone();
+        let base = key(1, 2, 3);
+        assert_eq!(base, key(1, 2, 3));
+        assert_ne!(base, key(9, 2, 3), "passphrase");
+        assert_ne!(base, key(1, 9, 3), "ML-KEM");
+        assert_ne!(base, key(1, 2, 9), "X25519");
     }
 }
