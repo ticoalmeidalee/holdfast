@@ -1719,18 +1719,35 @@ function Invoke-Stage2FirewallChecks {
             }
             $restoredOk = $false
             $removedOnRestore = $false
+            $cliOut = $qList.StdOut
             if (-not [string]::IsNullOrEmpty($qId)) {
                 $restRes = Invoke-HoldfastCli -ExePath $exe -ArgsList @('restore', $qId) -Environment $sysEnv
+                $cliOut = $cliOut + $restRes.StdOut
                 $restoredOk = ($restRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $quarExe))
                 $listAfterRest = Invoke-HoldfastCli -ExePath $exe -ArgsList @('firewall', 'list')
                 $removedOnRestore = ($listAfterRest.StdOut -notmatch [Regex]::Escape($quarExe))
             }
 
-            Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Guard add (in+out), list & restore removal' -Mode Automated `
-                -Status $(if ($goneExe -and $bothDirs -and $listedAfterQuar -and $restoredOk -and $removedOnRestore) { 'PASS' } else { 'FAIL' }) `
-                -Expected 'Guard quarantines disposable .exe, adds Inbound & Outbound rules, lists path, and restore removes both rules' `
-                -Actual ('Quarantined={0}, BothDirs={1}, Listed={2}, Restored={3}, RemovedOnRestore={4}' -f $goneExe, $bothDirs, $listedAfterQuar, $restoredOk, $removedOnRestore) `
-                -FinalState 'Disposable quarantined .exe restored and cleaned'
+            # The SYSTEM quarantine store is DPAPI-protected under the service account, so an
+            # elevated administrator cannot decrypt it; that restore step must run as SYSTEM.
+            $dpapiBlocked = (-not $restoredOk) -and ((($cliOut + $qList.StdErr) -match 'damaged'))
+            if ($dpapiBlocked) {
+                Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Guard add (in+out) and list' -Mode Automated `
+                    -Status $(if ($goneExe -and $bothDirs -and $listedAfterQuar) { 'PASS' } else { 'FAIL' }) `
+                    -Expected 'Guard quarantines the disposable .exe and adds Inbound & Outbound rules' `
+                    -Actual ('Quarantined={0}, BothDirs={1}, Listed={2}' -f $goneExe, $bothDirs, $listedAfterQuar) `
+                    -FinalState 'Disposable .exe quarantined'
+                Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Restore from the SYSTEM store' -Mode Manual -Status MANUAL `
+                    -Expected 'Restore removes both firewall rules' `
+                    -Actual 'The SYSTEM quarantine store is DPAPI-protected under the service account and an elevated administrator cannot decrypt it. Re-run this step as SYSTEM (scheduled task or psexec -s).' `
+                    -FinalState 'Manual'
+            } else {
+                Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Guard add (in+out), list & restore removal' -Mode Automated `
+                    -Status $(if ($goneExe -and $bothDirs -and $listedAfterQuar -and $restoredOk -and $removedOnRestore) { 'PASS' } else { 'FAIL' }) `
+                    -Expected 'Guard quarantines disposable .exe, adds Inbound & Outbound rules, lists path, and restore removes both rules' `
+                    -Actual ('Quarantined={0}, BothDirs={1}, Listed={2}, Restored={3}, RemovedOnRestore={4}' -f $goneExe, $bothDirs, $listedAfterQuar, $restoredOk, $removedOnRestore) `
+                    -FinalState 'Disposable quarantined .exe restored and cleaned'
+            }
         } else {
             Add-CheckResult -ItemId $id -ChecklistItem $name -SubCheck 'Guard add (in+out), list & restore removal' -Mode Skipped -Status SKIPPED `
                 -Expected 'Holdfast service running to test guard-driven quarantine + firewall add/restore' `

@@ -10,8 +10,10 @@ An open source antivirus and security suite for Windows 10 and 11 (64-bit) (`hol
 2. Press **Turn on**. It downloads detection rules and malware/scam domain lists, copies itself to `%LOCALAPPDATA%\Holdfast`, and starts at sign-in.
 3. Open **Shields** to install the tamper-resistant Windows service, enable the AMSI in-memory script shield, turn on the system-wide DNS Web Shield (`127.0.0.53` with Quad9 fallback), inspect/unblock Windows Firewall rules, or create/restore Volume Shadow Copy snapshots.
 4. Open **VPN** to import a WireGuard `.conf` and connect/disconnect (requires official WireGuard for Windows).
-5. Open **Vault** for the offline AES-256-GCM password manager and generator, or **Optimize** for 24h+ temp cleanup and reversible startup control.
+5. Open **Vault** for the offline post-quantum hybrid password vault and generator, or **Optimize** for 24h+ temp cleanup and reversible startup control. See [AGENTS.md](AGENTS.md) for what the vault's quantum resistance does and does not cover.
 6. Optional: press **Add ClamAV** on Home for far more signatures (226 MB download, over 1 GB memory).
+
+**Dashboard** shows protection status, last scan, quarantine, VPN, vault and recent events at a glance. Until the first status refresh it says `Checking...` rather than guessing.
 
 The guard tries to quarantine confirmed threats. For matching running programs and quarantined executables, it also requests Windows Firewall blocks, which require administrator access. Check Activity for failures. Suspicious files are reported only. On-demand scans leave files in place unless you choose quarantine.
 
@@ -30,6 +32,17 @@ Run `holdfast update` before your first CLI scan. The built-in test rules can de
 The desktop scan result and Activity log flag incomplete coverage. This includes unavailable detection rules, an unavailable installed ClamAV engine, unreadable items, online-only files, cancelled scans and scans that checked no files.
 
 To check that protection works: `holdfast test-file "%USERPROFILE%\Downloads\test.txt"`. The file should vanish into quarantine.
+
+## Replacing your primary antivirus
+
+Do this per machine, in order, and keep the old antivirus active until step 4 passes:
+
+1. In a disposable Windows VM (not your daily machine), run `tools/verify-guest.ps1` from an elevated prompt. It automates the Stage 2 checklist in [PLAN.md](PLAN.md) and prints the manual remainder (reboots, UAC, checkpoint revert). `-DryRun` inspects without changing anything.
+2. Uninstall the old antivirus with its official uninstaller, reboot, and confirm no leftover service, driver or scheduled task.
+3. Install Holdfast: put `holdfast.exe` and `holdfast_amsi.dll` in a stable folder, run it, press **Turn on**, then install the service from **Shields** (or `holdfast install-service`). Reboot.
+4. Run `tools/verify-guest.ps1` again against the installed state and confirm every check passes.
+
+Until step 4 passes on a machine, treat Holdfast as secondary. The builds are not code-signed yet, so SmartScreen warns on fresh PCs; signing, the ELAM boot driver and the Microsoft-assigned minifilter altitude are the remaining external gates (see [PLAN.md](PLAN.md) Stage 3 blockers).
 
 ## Known hashes
 
