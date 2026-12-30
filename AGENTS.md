@@ -7,7 +7,8 @@ The scanner and per-user guard work in isolated Windows 10 tests. Stage 2 is bui
 - Detection & guard: YARA-X, optional ClamAV, hash lists, process/script monitor, ransomware canaries + shadow-copy wipe blocking.
 - Hardened shields: Volume Shadow Copy rollback (`src/rollback.rs`, reparse-safe ancestor checks, junction pruning, 64 KB streaming, versioned backups), system-wide local DNS Web Shield (`src/web.rs`, `127.0.0.53:53`, backup persisted before mutation, RFC 5452 validation, Quad9 fallback), AMSI COM provider (`amsi/` -> `holdfast_amsi.dll` + `src/amsi.rs`, chunked `IAmsiStream::Read`, PE64 validation), Windows Firewall management (`src/firewall.rs`), WireGuard VPN (`src/vpn.rs`), SYSTEM service (`src/service.rs`).
 - Phase 4 suite: offline CNG AES-256-GCM Password Vault (`src/vault.rs`) and safe reversible Startup & Junk Optimizer (`src/optimize.rs`).
-- Stage 3 targets Windows 11 24H2+ x64. The service client is wired and pipe-tested. Its current policy checks previously quarantined paths only. A loaded driver and pre-execution scanning of unseen content remain unverified.
+- Stage 3 targets both Windows 10 22H2 / Windows 11 21H2–23H2 (`driver/pre-24h2/holdfast_minifilt.inf`) and Windows 11 24H2+ (`driver/holdfast_minifilt.inf`); `driver/check-packages.ps1` verifies both source INF layouts agree. The service client is wired and pipe-tested. Its current policy checks previously quarantined paths only. A loaded driver and pre-execution scanning of unseen content remain unverified.
+- Cross-platform core & Apple client: shared `holdfast-core` crate (`core/`, C ABI `hf_check`) drives both Windows indicators and the universal macOS 13+ / iOS 16+ SwiftUI app (`apple/Holdfast.xcodeproj`, `apple/build-core.sh`, `apple/README.md`). `holdfast-core` cross-compiles cleanly for all 5 Apple targets on Windows; building/running the SwiftUI app itself requires a Mac with Xcode 16+. iOS is on-demand only due to Apple's App Sandbox.
 No license file yet: the owner has to choose one before publishing. Local-only repo at `C:\Users\ticoa\Desktop\work\holdfast`, nothing pushed.
 
 ## Known gaps (deferred or externally gated)
@@ -18,6 +19,7 @@ No license file yet: the owner has to choose one before publishing. Local-only r
 - The per-user guard stands by while the service reports running; live service recovery (`restart_on_failure`) is untested.
 - The VPN needs WireGuard for Windows installed separately and a user-supplied `.conf`; stored config is protected by folder ACL + owner checks rather than encryption.
 - `optimize` startup list omits entries disabled in Task Manager and 32-bit all-users keys. `vault` CLI passphrase entry may echo in Git Bash's mintty (works hidden in Windows Terminal / PowerShell / cmd and the desktop UI).
+- `apple/` SwiftUI app has not been built or run in Xcode yet (this host is Windows 10 with no linked Mac); macOS real-time protection requires an Apple Developer ID + Endpoint Security System Extension entitlement, and iOS restricts apps to user-selected on-demand files and pasted links.
 
 ## Commands
 - `cargo test --workspace`, `cargo build --release --workspace`

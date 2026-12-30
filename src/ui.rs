@@ -378,7 +378,7 @@ impl App {
         let stamp = web::path().metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
         if stamp != self.domain_stamp {
             self.domain_stamp = stamp;
-            self.domain_count = if stamp.is_some() { web::Domains::load().len() } else { 0 };
+            self.domain_count = if stamp.is_some() { web::load_domains().len() } else { 0 };
         }
         self.vpn = vpn::view();
         self.vault_exists = vault::exists();

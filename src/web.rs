@@ -3,7 +3,7 @@
 //! validates upstream DNS replies per RFC 5452, and restores exact original DNS on disable or uninstall.
 use crate::{service, store, win};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -38,71 +38,13 @@ pub fn is_enabled() -> bool {
     config_path().is_ok_and(|p| p.exists())
 }
 
-#[derive(Default)]
-pub struct Domains(HashSet<String>);
+pub use holdfast_core::Domains;
 
-impl Domains {
-    pub fn parse(source: &str) -> Result<Self, String> {
-        let mut names = HashSet::new();
-        for line in source.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
-            if !line.contains('.') || line.len() > 253 || !line.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
-                return Err("invalid domain list".into());
-            }
-            names.insert(line.to_ascii_lowercase());
-        }
-        if names.is_empty() {
-            return Err("empty domain list".into());
-        }
-        Ok(Self(names))
-    }
-
-    pub fn load() -> Self {
-        std::fs::read_to_string(path()).map_err(|e| e.to_string()).and_then(|s| Self::parse(&s)).unwrap_or_else(|e| {
-            store::log_event("warning", format!("Web warnings off: {e}"));
-            Self::default()
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_blocked(&self, host: &str) -> Option<&str> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if normalized.is_empty() {
-            return None;
-        }
-        let mut candidate = normalized.as_str();
-        loop {
-            if let Some(name) = self.0.get(candidate) {
-                return Some(name);
-            }
-            let Some((_, rest)) = candidate.split_once('.') else { break };
-            candidate = rest;
-        }
-        None
-    }
-
-    pub fn find(&self, text: &str) -> Option<&str> {
-        if self.0.is_empty() {
-            return None;
-        }
-        for (i, _) in text.match_indices("://") {
-            let scheme = &text[..i];
-            if !["http", "https"].iter().any(|s| scheme.get(i.saturating_sub(s.len())..).is_some_and(|v| v.eq_ignore_ascii_case(s))) {
-                continue;
-            }
-            let authority = text[i + 3..].split(|c: char| c.is_whitespace() || "/\\?#\"'<>(),;|".contains(c)).next()?;
-            let host = authority.rsplit('@').next()?.split(':').next()?;
-            if let Some(hit) = self.is_blocked(host) {
-                return Some(hit);
-            }
-        }
-        None
-    }
+pub fn load_domains() -> Domains {
+    std::fs::read_to_string(path()).map_err(|e| e.to_string()).and_then(|s| Domains::parse(&s)).unwrap_or_else(|e| {
+        store::log_event("warning", format!("Web warnings off: {e}"));
+        Domains::default()
+    })
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -244,7 +186,7 @@ pub fn status() -> String {
     if is_enabled() {
         return describe(probe(LISTEN_ADDR));
     }
-    let count = Domains::load().len();
+    let count = load_domains().len();
     format!("Web Shield is off (URL warnings only, {count} domains loaded). Run holdfast web enable to block across browsers.")
 }
 
@@ -593,7 +535,7 @@ pub fn handle_dns_packet(
     };
     if qname == PROBE_NAME {
         let mut resp = nxdomain_response(packet, qend)?;
-        resp[3] = 0x80 | if domains.len() == 0 { REFUSED } else { 0 };
+        resp[3] = 0x80 | if domains.is_empty() { REFUSED } else { 0 };
         return Some(resp);
     }
     if let Some(matched) = domains.is_blocked(&qname) {

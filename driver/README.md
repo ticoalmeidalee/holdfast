@@ -1,11 +1,22 @@
 # Holdfast Stage 3
 
-This demand-start minifilter targets Windows 11 24H2 and later on x64, on local NTFS volumes. It implements a file-open policy hook. The Rust service (`src/driver.rs`, `src/service.rs`) includes the `fltlib.dll` port client loop and connects automatically when the driver is loaded. ELAM requires a separate boot driver and certification.
+This experimental demand-start minifilter targets local NTFS volumes on x64 Windows 10 and 11. The Rust service connects through FltMgr when the driver is loaded. Its current policy checks paths already in service quarantine. It cannot establish whether an unseen program is safe before launch. ELAM requires a separate boot driver and certification.
+
+## Select the package for the target PC
+
+| Target client | Source INF | Instance key relative to the service |
+|---|---|---|
+| Windows 10 22H2 (19045) and Windows 11 21H2 through 23H2 (22000, 22621, 22631) | [pre-24h2/holdfast_minifilt.inf](pre-24h2/holdfast_minifilt.inf) | Instances |
+| Windows 11 24H2 and later (26100+) | [holdfast_minifilt.inf](holdfast_minifilt.inf) | Parameters\Instances |
+
+Microsoft changed the [instance key location](https://learn.microsoft.com/windows-hardware/drivers/ifs/creating-an-inf-file-for-a-minifilter-driver) in 24H2. Both packages use the same source and service name. Build in separate output folders with exactly one INF per package. Generate and sign each catalog independently. The INF alone does not enforce the build boundary, so select by the target OS build before installation. On OS upgrades crossing 26100, verify the correct package and attached instance in a guest.
+
+From the repo root, run `./driver/check-packages.ps1` to compare source registrations offline. Pass `-InfVerif <path-to-InfVerif.exe>` for WDK validation. Compilation and INF validation do not exercise kernel behavior. Test each row independently in a disposable guest before distribution.
 
 ## Build a test package
 
-1. Install Visual Studio 2022 with C++ tools, the WDK extension and matching Windows SDK and WDK builds (26100 or later). Create an empty WDM kernel driver project, choose x64 Debug, set the target name to `holdfast_minifilt` and use C17. Add the C file, header and INF here. Remove any generated entry point and INF. Add `FltMgr.lib` to linker dependencies.
-2. In a lab copy of the INF, replace the deliberately invalid altitude with a nonconflicting development value in the [FSFilter Anti-Virus range](https://learn.microsoft.com/windows-hardware/drivers/ifs/load-order-groups-and-altitudes-for-minifilter-drivers). Check the VM with `fltmc filters`. Obtain a [Microsoft-assigned altitude](https://learn.microsoft.com/windows-hardware/drivers/ifs/minifilter-altitude-request) before distribution. Keep the service demand-start. The [instance registry keys](https://learn.microsoft.com/windows-hardware/drivers/ifs/creating-an-inf-file-for-a-minifilter-driver) use the 24H2 layout.
+1. Install Visual Studio 2022 with C++ tools, the WDK extension and matching Windows SDK and WDK builds (26100 or later). Create an empty WDM kernel driver project, choose x64 Debug, set the target name to `holdfast_minifilt` and use C17. Target the Windows 10 2004 API baseline (`NTDDI_WIN10_VB`) for the shared binary. This is the minimum for [ExAllocatePool2](https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2). Add the C file, header and the selected INF. Remove any generated entry point and INF. Add `FltMgr.lib` to linker dependencies.
+2. In a lab copy of the selected INF, replace the deliberately invalid altitude with a nonconflicting development value in the [FSFilter Anti-Virus range](https://learn.microsoft.com/windows-hardware/drivers/ifs/load-order-groups-and-altitudes-for-minifilter-drivers). Check the VM with `fltmc filters`. Obtain a [Microsoft-assigned altitude](https://learn.microsoft.com/windows-hardware/drivers/ifs/minifilter-altitude-request) before distribution. Keep the service demand-start.
 3. Select Test Sign and SHA-256 for driver and package. Build the solution with Inf2Cat enabled. Run `InfVerif /w holdfast_minifilt.inf` on the packaged INF. Check that the package contains the INF, embedded test-signed SYS and signed CAT. Export only the public test certificate for the guest. Changing the INF or SYS requires regenerating and signing the catalog.
 
 ## Verify in a disposable VM

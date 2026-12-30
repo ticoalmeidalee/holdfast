@@ -1679,6 +1679,7 @@ name = "holdfast"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "holdfast-core",
  "notify",
  "rayon",
  "rfd",
@@ -1689,6 +1690,14 @@ dependencies = [
  "walkdir",
  "windows-sys 0.61.2",
  "yara-x",
+ "zip",
+]
+
+[[package]]
+name = "holdfast-core"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
  "zip",
 ]
 

@@ -1,8 +1,8 @@
 # Holdfast
 
-An open source antivirus and security suite for Windows 10 and 11 (64-bit) (`holdfast.exe` + `holdfast_amsi.dll`, plus Stage 3 WDK minifilter scaffold in `driver/`). No account, no telemetry. Files never leave the PC.
+An open source antivirus and security suite for Windows 10 and 11 (64-bit) (`holdfast.exe` + `holdfast_amsi.dll`, Stage 3 WDK minifilter packages in `driver/`), plus a shared Rust core (`core/`) and universal SwiftUI client for macOS 13+ and iOS 16+ (`apple/`). No account, no telemetry. Files never leave the device.
 
-**Keep your primary antivirus active.** The scanner and per-user guard work in local tests. The elevated shields still need end-to-end testing in a disposable Windows VM. The experimental kernel driver targets Windows 11 24H2 or later and is absent from the desktop build. See [PLAN.md](PLAN.md).
+**Keep your primary antivirus active.** The Windows scanner and per-user guard work in local tests. The elevated shields still need end-to-end testing in a disposable Windows VM. Experimental kernel driver INFs cover both Windows 10 22H2 / Windows 11 21H2–23H2 and Windows 11 24H2+ (absent from the desktop build). The Apple client needs a Mac with Xcode 16+ to build and is on-demand only on iOS. See [PLAN.md](PLAN.md) and [apple/README.md](apple/README.md).
 
 ## Use
 
@@ -37,7 +37,8 @@ abuse.ch offers a large malware hash list with a free account. Download an expor
 
 ## Build
 
-`cargo build --release --workspace` with the Rust MSVC toolchain. Outputs are `target\release\holdfast.exe` and `target\release\holdfast_amsi.dll`. See [driver/README.md](driver/README.md) for the Stage 3 WDK kernel minifilter build and signing checklist.
+- **Windows:** `cargo build --release --workspace` with the Rust MSVC toolchain. Outputs are `target\release\holdfast.exe` and `target\release\holdfast_amsi.dll`. See [driver/README.md](driver/README.md) for the Windows 10 and 11 WDK kernel minifilter build and signing checklist.
+- **macOS & iOS:** On a Mac with Xcode 16+ and Rust, run `sh apple/build-core.sh` and build `apple/Holdfast.xcodeproj` (details in [apple/README.md](apple/README.md)).
 
 ## Credits
 

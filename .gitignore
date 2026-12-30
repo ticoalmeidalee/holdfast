@@ -1,2 +1,6 @@
 /target
 /dist
+/apple/Libraries
+/apple/DerivedData
+xcuserdata/
+*.xcuserstate

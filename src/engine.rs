@@ -32,10 +32,7 @@ rule EICAR_Test_File {
   condition: $a at 0
 }"#;
 
-/// Harmless content that Holdfast treats as malware, for checking that protection works.
-pub fn test_file_content() -> String {
-    ["HOLDFAST", "HARMLESS", "TEST"].join("-")
-}
+pub use holdfast_core::test_file_content;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -118,7 +115,7 @@ impl Engine {
         let rules = rules.unwrap_or_else(|| compile("").0);
         let use_clam = clam::is_ready();
         Self {
-            domains: crate::web::Domains::load(),
+            domains: crate::web::load_domains(),
             rule_count: rules.iter().len(),
             rules_loaded,
             rules,

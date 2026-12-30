@@ -51,18 +51,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
-pub type Hash = [u8; 32];
+pub use holdfast_core::{Hash, parse_hashes};
 
 pub fn hex(h: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Every standalone 64-digit hex token is a SHA-256, so plain lists and CSV exports both work.
-pub fn parse_hashes(text: &str) -> HashSet<Hash> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|t| std::array::from_fn(|i| u8::from_str_radix(&t[i * 2..i * 2 + 2], 16).unwrap()))
-        .collect()
 }
 
 pub fn load_hashes(name: &str) -> HashSet<Hash> {
