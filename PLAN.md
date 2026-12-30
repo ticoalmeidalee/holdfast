@@ -35,6 +35,6 @@ Use disposable files, a test account and a guest checkpoint. Record Windows buil
 
 ## Stage 3 blockers
 
-The current service policy compares execution and script-read paths with the service quarantine list in memory. It does not inspect new file contents before execution. The driver allows access on disconnect, invalid replies or timeout. Validate actual file identity, latency, cancellation and safe fallback in a kernel-debugging guest before considering deployment.
+The current service policy scans execution and script-read file content (hashes, YARA-X, markers, ClamAV when running) and blocks only Malicious verdicts, with a memory cache and fail-open behavior: the driver allows access on disconnect, invalid replies or timeout, and the first run of an unseen file slips through if its scan exceeds 75 ms. Validate actual file identity, latency, cancellation and safe fallback in a kernel-debugging guest before considering deployment.
 
 Follow the [driver checklist](driver/README.md) for the assigned altitude, signing and certification work. A separate ELAM boot driver and protected antimalware service are still outstanding. Sign the desktop releases and provider, then obtain independent results for detection, false positives and performance before evaluating Holdfast as a primary antivirus.

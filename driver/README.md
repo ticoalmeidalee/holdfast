@@ -1,6 +1,6 @@
 # Holdfast Stage 3
 
-This experimental demand-start minifilter targets local NTFS volumes on x64 Windows 10 and 11. The Rust service connects through FltMgr when the driver is loaded. Its current policy checks paths already in service quarantine. It cannot establish whether an unseen program is safe before launch. ELAM requires a separate boot driver and certification.
+This experimental demand-start minifilter targets local NTFS volumes on x64 Windows 10 and 11. The Rust service connects through FltMgr when the driver is loaded. Its current policy scans file content (hashes, YARA-X, markers, ClamAV when running) before execution or script read and blocks only Malicious verdicts; the kernel allows after 75 ms and late verdicts are cached, so the first run of an unseen file can slip through. ELAM requires a separate boot driver and certification.
 
 ## Select the package for the target PC
 
