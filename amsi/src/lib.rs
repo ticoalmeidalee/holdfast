@@ -628,7 +628,7 @@ mod tests {
             // 1. Benign script with short chunk reads -> NOT_DETECTED.
             let mut benign = MockStream {
                 vtbl: &MOCK_VTBL,
-                data: utf16_bytes("Get-ChildItem C:\\Users\\ticoa\\Documents"),
+                data: utf16_bytes("Get-ChildItem C:\\Users\\testuser\\Documents"),
                 app_utf16: "PowerShell".encode_utf16().chain([0]).collect(),
                 chunk_limit: 16,
                 bad_attr_len: false,

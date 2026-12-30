@@ -1285,7 +1285,8 @@ mod tests {
 
     #[test]
     fn half_a_key_is_hidden_but_long_words_and_paths_are_not() {
-        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        // A synthetic 32-byte key, not a real one: base64 of made-up text.
+        let key = "MjAyNkhlbGxvV29ybGREaXN0YW5jZUtleU5vdFJlYWw=";
         let (a, b) = key.split_at(22);
         assert_eq!(safe_text(&format!("Invalid key: {a} {b}")), "Invalid key: [redacted] [redacted]");
         for harmless in [

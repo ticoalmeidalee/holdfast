@@ -283,7 +283,7 @@ mod tests {
             ("powershell", "-WindowStyle Hidden -Command Get-Process"),
             ("powershell", "-Command \"Invoke-WebRequest https://example.invalid/a.zip -OutFile a.zip\""),
             ("powershell", "-Command \"Write-Host 'one`ntwo`tthree`rfour'\""),
-            ("powershell", "-Command \"Get-ChildItem C:\\Users\\williamsinc\""),
+            ("powershell", "-Command \"Get-ChildItem C:\\Users\\testuser\""),
             ("mshta", "C:\\app\\help.hta"),
             ("rundll32", "shell32.dll,Control_RunDLL desk.cpl"),
             ("regsvr32", "/s C:\\app\\a.dll"),

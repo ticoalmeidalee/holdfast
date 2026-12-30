@@ -16,7 +16,7 @@ The Windows desktop build runs on x64 Windows 10 and 11, and [driver/README.md](
 ## Stage 1 coverage
 
 - Quick, folder and drive scans use YARA Forge rules, optional SHA-256 lists and optional ClamAV. Nested ZIP inspection has size, count and depth limits.
-- Complete scans with no findings return 0. Findings take priority and return 1 even on an incomplete scan. Other incomplete scans and errors return 2. See [scan results](README.md#use).
+- Complete scans with no findings return 0. Findings take priority and return 1 even on an incomplete scan. Other incomplete scans and errors return 2. See [scan results](README.md#quick-start-windows).
 - The guard checks changed files after a write. It polls for processes after they start. It attempts quarantine for confirmed threats and reports suspicious items. Restoring an item trusts that exact content.
 - The guard checks for daily updates and retries missing or invalid rule packs. The service and the user account have separate definitions, activity logs and quarantine stores.
 
