@@ -45,7 +45,7 @@ actor Checker {
 
     func coverage() -> CheckResult {
         removeOrphans()
-        run(4, "", label: "Detection lists")
+        return run(4, "", label: "Detection lists")
     }
 
     nonisolated static func host(_ input: String) -> String? {

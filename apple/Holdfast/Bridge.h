@@ -1,4 +1,5 @@
-#pragma once
+#ifndef HOLDFAST_BRIDGE_H
+#define HOLDFAST_BRIDGE_H
 #include <stdint.h>
 #include <stddef.h>
 
@@ -7,3 +8,4 @@
 // Returns 0 for no match or validation success, 1 for a finding, 2 for incomplete or error.
 int32_t hf_check(int32_t mode, const char *input, const char *hashes_path,
                  const char *domains_path, char *message, size_t capacity);
+#endif
