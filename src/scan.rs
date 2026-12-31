@@ -75,7 +75,7 @@ impl Progress {
     }
 }
 
-pub fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
+fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
     let mut h = Sha256::new();
     h.update(path.as_os_str().as_encoded_bytes());
     for n in [meta.file_size(), meta.last_write_time(), meta.creation_time(), version] {
@@ -87,8 +87,9 @@ pub fn cache_key(path: &Path, meta: &Metadata, version: u64) -> u64 {
 /// How much of each end of a file goes into `content_key`.
 const FINGERPRINT: u64 = 4 << 10;
 
-/// `cache_key` plus the first and last 4 KiB, so a rewrite that puts the old size and times back is a new file.
-/// Accepted risk: a rewrite with the same size and times that only differs between those two parts keeps its key.
+/// `cache_key` plus the NTFS change journal number and the first and last 4 KiB, so a rewrite that puts the old
+/// size and times back is a new file. Without a journal (FAT, USB sticks), a rewrite with the same size and times
+/// that only differs between those two parts keeps its key: the accepted risk there.
 /// Opens the file, which would download an online-only one.
 pub fn content_key(path: &Path, version: u64) -> io::Result<u64> {
     let mut file = File::open(path)?;
@@ -96,9 +97,14 @@ pub fn content_key(path: &Path, version: u64) -> io::Result<u64> {
     let mut ends = Vec::new();
     (&file).take(FINGERPRINT).read_to_end(&mut ends)?;
     file.seek(SeekFrom::Start(meta.file_size().saturating_sub(FINGERPRINT)))?;
-    file.take(FINGERPRINT).read_to_end(&mut ends)?;
+    (&file).take(FINGERPRINT).read_to_end(&mut ends)?;
     let mut h = Sha256::new();
     h.update(cache_key(path, &meta, version).to_le_bytes());
+    h.update(crate::win::file_usn(&file).map_or([0xff; 9], |usn| {
+        let mut b = [0; 9];
+        b[1..].copy_from_slice(&usn.to_le_bytes());
+        b
+    }));
     h.update(ends);
     Ok(u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()))
 }
@@ -207,7 +213,10 @@ pub fn run(engine: &Engine, targets: &[PathBuf], quick: bool, use_cache: bool, p
                     p.cloud_only.fetch_add(1, Relaxed);
                     return;
                 }
-                let key = cache_key(path, &meta, engine.version);
+                let key = match content_key(path, engine.version) {
+                    Ok(k) => k,
+                    Err(e) => return give_up(path.into(), e.to_string()),
+                };
                 if use_cache && let Some(why) = known.get(&key) {
                     if !why.is_empty() {
                         return give_up(path.into(), why.clone());
@@ -359,7 +368,7 @@ mod tests {
         engine.use_clam = false;
         let path = root.join("app.txt");
         let time = std::time::SystemTime::now();
-        // Same size and dates, so only the content tells the two apart and the cache key does not.
+        // Same size and dates, so only the content tells the two apart, not the size and times.
         let write = |text: &str| {
             let file = File::options().write(true).create(true).truncate(false).open(&path).unwrap();
             io::Write::write_all(&mut &file, text.as_bytes()).unwrap();
@@ -384,9 +393,8 @@ mod tests {
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
         assert_eq!(scan(&engine, false), (0, 0, 1));
         drop(held);
-        assert_eq!(scan(&engine, true), (0, 0, 0), "after a failure");
-
-        assert_eq!(scan(&engine, true), (0, 1, 0));
+        // The change journal shows the file is the one scanned clean above, so a lock in between changes nothing.
+        assert_eq!(scan(&engine, true), (0, 1, 0), "unchanged since its clean scan");
         engine.rules_loaded = false;
         scan(&engine, false);
         engine.rules_loaded = true;
@@ -394,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn content_key_covers_both_ends_of_a_file_but_not_its_middle() {
+    fn content_key_changes_for_any_rewrite_with_the_same_size_and_times() {
         let path = std::env::temp_dir().join(format!("holdfast-ends-{}", std::process::id()));
         let time = std::time::SystemTime::now();
         // One file throughout, so the created date stays the same as well.
@@ -411,12 +419,13 @@ mod tests {
             content_key(&path, 1).unwrap()
         };
         let same = key_with_change_at(None);
-        assert_eq!(key_with_change_at(None), same);
+        assert_eq!(content_key(&path, 1).unwrap(), same, "reading alone keeps the key");
         for at in [0, 4095, 8192, 12287] {
             assert_ne!(key_with_change_at(Some(at)), same, "byte {at}");
         }
+        // The temp folder is on the NTFS system drive, where the change journal catches the middle too.
         for at in [4096, 8191] {
-            assert_eq!(key_with_change_at(Some(at)), same, "byte {at} is outside, the accepted risk");
+            assert_ne!(key_with_change_at(Some(at)), same, "byte {at} in the middle");
         }
         assert_ne!(content_key(&path, 2).unwrap(), key_with_change_at(None), "new definitions");
         drop(file);

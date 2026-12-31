@@ -187,6 +187,30 @@ pub fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     }
 }
 
+/// The change journal number of the open file. NTFS moves it on every write and programs cannot set it back,
+/// so unlike the modified time it shows any rewrite. Errors on drives without one (FAT, USB sticks).
+/// shortcut: with the journal deleted (admin only) writes stop moving it, so keys fall back to size, times and ends.
+pub fn file_usn(file: &File) -> io::Result<i64> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2};
+    // The record is followed by the file name, which is not needed but must fit.
+    let mut buf = [0u64; 128];
+    let mut got = 0u32;
+    // SAFETY: the output buffer is valid for its stated size and outlives the call.
+    let ok = unsafe {
+        DeviceIoControl(file.as_raw_handle(), FSCTL_READ_FILE_USN_DATA, std::ptr::null(), 0, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32, &mut got, std::ptr::null_mut())
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful call wrote at least a version 2 record header at the start of the 8-aligned buffer.
+    let record = unsafe { &*(buf.as_ptr() as *const USN_RECORD_V2) };
+    if (got as usize) < size_of::<USN_RECORD_V2>() || record.MajorVersion != 2 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "no change journal"));
+    }
+    Ok(record.Usn)
+}
+
 /// Deletes the file that is open, whatever its path leads to by now. The file must be open with DELETE access.
 pub fn delete_open(file: &File) -> io::Result<()> {
     let flags = FILE_DISPOSITION_FLAG_DELETE

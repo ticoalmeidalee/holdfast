@@ -17,7 +17,7 @@ Roadmap and task numbers: [replacement plan](../superpowers/plans/2026-12-31-hol
 | 2 | Minifilter altitude, ELAM, protected (PPL) service | open | | Company identity, Microsoft altitude assignment, MVI membership |
 | 3 | Durable event history and branded notifications delivered from the service to the signed-in user | open | | Live check with the installed service |
 | 4 | Signed update manifests with staged rollback | open | | Release signing key and hosting decision |
-| 5 | Cache identity: no stale verdict for a same-size, same-time rewrite | open | | Content fingerprint in guard and on-demand scans |
+| 5 | Cache identity: no stale verdict for a same-size, same-time rewrite (NTFS) | pass | `scan::tests::content_key_changes_for_any_rewrite_with_the_same_size_and_times` | FAT/USB drives keep the 4 KiB-ends fallback |
 | 5 | Loaded-driver first-open decisions on each Windows branch | open | | Kernel-debugging guest with a test-signed driver |
 | 6 | Detection and false-positive rates on a representative set | open | | Independent lab or curated sample corpus |
 | 7 | Windows CI, reproducible build, security policy | open | | |

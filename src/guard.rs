@@ -596,8 +596,7 @@ fn check_process(engine: &Engine, process: &win::Process, memory: &Memory) {
 
 /// Nothing when the file is clean, was clean before and has not changed, or cannot be looked at.
 fn check_once(engine: &Engine, path: &Path, memory: &Memory) -> Option<Verdict> {
-    let meta = path.metadata().ok()?;
-    let key = scan::cache_key(path, &meta, engine.version);
+    let key = scan::content_key(path, engine.version).ok()?;
     if memory.clean.lock().unwrap().contains(&key) {
         return None;
     }
