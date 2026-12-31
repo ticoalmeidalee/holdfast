@@ -50,12 +50,24 @@ pub fn turn_on() -> Result<(), String> {
     let installed = store::data_dir().join("Holdfast.exe");
     let me = std::env::current_exe().map_err(err)?;
     if me != installed {
-        stop()?;
-        store::write_atomic(&installed, &fs::read(&me).map_err(err)?).map_err(err)?;
-        // The AMSI provider and the service installer look for it beside the program.
+        // Read everything before stopping anything, so a failure here leaves the old copy running.
+        let program = fs::read(&me).map_err(err)?;
         let dll = me.with_file_name("holdfast_amsi.dll");
-        if dll.is_file() {
-            store::write_atomic(&installed.with_file_name("holdfast_amsi.dll"), &fs::read(dll).map_err(err)?).map_err(err)?;
+        let dll = dll.is_file().then(|| fs::read(dll)).transpose().map_err(err)?;
+        let was_running = is_running();
+        stop()?;
+        if let Err(e) = store::write_atomic(&installed, &program) {
+            // The write is atomic, so the old copy is intact: put protection back as it was.
+            if was_running && installed.is_file() {
+                let _ = win::hidden(&installed).arg("guard").spawn();
+            }
+            return Err(format!("Holdfast could not be updated, so the installed copy keeps running: {e}"));
+        }
+        // The AMSI provider and the service installer look for it beside the program. Without it only those lack it.
+        if let Some(dll) = dll
+            && let Err(e) = store::write_atomic(&installed.with_file_name("holdfast_amsi.dll"), &dll)
+        {
+            store::log_event("warning", format!("The AMSI provider could not be copied beside Holdfast: {e}"));
         }
     }
     crate::install::register(&installed);

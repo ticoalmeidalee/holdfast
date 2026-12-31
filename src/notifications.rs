@@ -51,7 +51,10 @@ impl Alert {
     /// Alerts that need the user to act now. Quiet time never holds these back.
     fn urgent(self) -> bool {
         use Alert::*;
-        matches!(self, TrustListUnreadable | NotRemoved | RansomUnknown | RansomRunning | WipeRunning | ScriptRunning | Test)
+        matches!(
+            self,
+            TrustListUnreadable | NotRemoved | RansomUnknown | RansomRunning | WipeRunning | ScriptRunning | SuspiciousUrl | SuspiciousScript | ServiceStopped | Test
+        )
     }
 }
 
@@ -316,6 +319,12 @@ mod tests {
         let day = Quiet { hours: Some((9, 17)), ..off };
         assert!(held(Alert::SiteBlocked, &day, 9, 0, false) && !held(Alert::SiteBlocked, &day, 17, 0, false));
         assert!(!held(Alert::Test, &day, 10, 0, false), "a test must always show");
+        // Each alert, by whether it needs the user to act. Nothing was stopped, or protection was lost, for the urgent ones.
+        let routine = [Alert::SiteBlocked, Alert::Quarantined, Alert::RansomStopped, Alert::WipeBlocked, Alert::OpenBlocked, Alert::DefinitionsStale];
+        let all: Vec<Alert> = (0..=255).filter_map(Alert::from_code).collect();
+        for alert in all {
+            assert_eq!(alert.urgent(), !routine.contains(&alert), "{alert:?}");
+        }
         assert_eq!(serde_json::from_str::<Quiet>("{}").unwrap(), Quiet::default(), "old or empty settings keep the defaults");
     }
 

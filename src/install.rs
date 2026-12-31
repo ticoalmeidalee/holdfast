@@ -47,21 +47,35 @@ pub fn register(exe: &std::path::Path) {
 /// Turns protection off and removes the program, its shortcut and its entries. Keeps the user's own data.
 pub fn uninstall() -> Result<String, String> {
     guard::turn_off()?;
-    if let Some(lnk) = shortcut() {
-        let _ = std::fs::remove_file(lnk);
+    let mut left = Vec::new();
+    if let Some(lnk) = shortcut()
+        && let Err(e) = std::fs::remove_file(&lnk)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        left.push(format!("the Start menu shortcut ({e})"));
     }
-    win::delete_user_key(UNINSTALL_KEY);
+    if !win::delete_user_key(UNINSTALL_KEY) {
+        left.push("the entry in Settings > Apps".to_string());
+    }
     win::delete_user_key(&format!(r"Software\Classes\AppUserModelId\{}", crate::notifications::APP_ID));
+    // The data folder is where turn_on installed the program, so its fixed program names are Holdfast's own. A
+    // HOLDFAST_DATA override is checked by data_dir and set by this same account, which gains nothing by misdirecting it.
     let dir = store::data_dir();
     let files: Vec<String> = PROGRAM_FILES.iter().map(|f| dir.join(f).display().to_string()).collect();
     // A running program cannot delete itself, so a helper removes it once this process has exited, however long a
     // message box keeps it open. Paths go in through the environment, never as PowerShell text.
-    let _ = win::hidden(win::system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+    let helper = win::hidden(win::system32(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", "Wait-Process -Id $env:HF_PID -ErrorAction SilentlyContinue; Remove-Item -LiteralPath ($env:HF_FILES -split '\\|') -Force -ErrorAction SilentlyContinue"])
         .env("HF_PID", std::process::id().to_string())
         .env("HF_FILES", files.join("|"))
         .spawn();
-    let mut done = format!("Holdfast is uninstalled. Your vault, quarantine and activity are kept in {} until you delete that folder.", dir.display());
+    if let Err(e) = helper {
+        left.push(format!("the program files in {} ({e})", dir.display()));
+    }
+    if !left.is_empty() {
+        return Err(format!("protection is off, but these could not be removed: {}. Delete them by hand", left.join("; ")));
+    }
+    let mut done = format!("Holdfast is uninstalled. Its program files are removed as soon as this window closes. Your vault, quarantine and activity are kept in {} until you delete that folder.", dir.display());
     // It runs from Program Files on its own, so removing this account's copy leaves it running.
     if crate::service::is_installed() {
         done += r#" The Holdfast system service is still installed: as administrator, run "C:\Program Files\Holdfast\holdfast.exe" uninstall-service to remove it."#;
