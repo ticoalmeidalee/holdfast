@@ -13,22 +13,31 @@ gh run download $run --name holdfast-windows-unsigned --dir dist\release
 
 Use an empty folder each time. If `$run` is empty, the build has not passed: stop. The signature vouches for whatever GitHub built, so sign only a run of your own commit in this repository.
 
-## One time: make the key
+Never run a downloaded build while E: is plugged in, and never type the key's passphrase into one. If GitHub's build were ever tampered with, it could copy the key.
 
-Get the build, plug in E: and run, typing the passphrase twice at the hidden prompt:
+## One time: make the key and the signing copy
+
+This is the only part compiled on the maintainer's PC. Run `cargo build --release --locked`, plug in E: and run, typing the passphrase twice at the hidden prompt:
 
 ```powershell
 New-Item -ItemType Directory -Force E:\Holdfast | Out-Null
-.\dist\release\holdfast.exe release-key E:\Holdfast\release-signing.key
+.\target\release\holdfast.exe release-key E:\Holdfast\release-signing.key
 ```
 
-Copy the printed public key into `RELEASE_KEY` in `src/release.rs` (as 32 bytes), commit, and unplug E:. The public key is safe to publish. The key file and passphrase never go in the repo, CI or the vault.
+Copy the printed public key into `RELEASE_KEY` in `src/release.rs` (as 32 bytes) and commit. Build once more, then keep that trusted copy with the key and free the disk space:
+
+```powershell
+Copy-Item target\release\holdfast.exe E:\Holdfast\sign.exe
+cargo clean
+```
+
+Unplug E:. The public key is safe to publish. The key file and passphrase never go in the repo, CI or the vault.
 
 ## Each release
 
 1. Raise `version` in `Cargo.toml`, commit and push.
 2. Get the build as above. `dist\release` is the `<folder>` below.
-3. Plug in E: and sign: `.\dist\release\holdfast.exe release-sign E:\Holdfast\release-signing.key <folder> <version>`. It refuses a key other than the trusted one and a version the program was not built as.
+3. Plug in E: and sign with the trusted copy: `E:\Holdfast\sign.exe release-sign E:\Holdfast\release-signing.key <folder> <version>`. It reads the new program without running it, and refuses one built as another version or without this key.
 4. Unplug E:. Publish all four files: `gh release create v<version> <folder>\holdfast.exe <folder>\holdfast_amsi.dll <folder>\manifest.json <folder>\manifest.sig --title "Holdfast <version>"`.
 5. Installed copies find it within a day, alert once, and install when the user presses **Install update** on Home (or runs `holdfast app-update install`).
 

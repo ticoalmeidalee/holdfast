@@ -1,14 +1,16 @@
 //! Signed app updates. A release is a manifest of file hashes signed with the maintainer's key, which lives only on
 //! an offline drive. Installed copies trust nothing but the public key below: an update must verify against it, be a
 //! newer version, and match every hash before it can replace the program.
-use crate::{store, update, vault, win};
+use crate::{guard, store, update, vault, win};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The maintainer's public key. All zeros until the key is made, which turns app updates off.
-pub const RELEASE_KEY: [u8; 32] = [0; 32];
+static RELEASE_KEY: [u8; 32] = [0; 32];
+/// Also found in the program's bytes, so that signing can check a build without running it.
+const BUILT_AS: &str = concat!("HOLDFAST-VERSION:", env!("CARGO_PKG_VERSION"), ";");
 const BASE: &str = "https://github.com/ticoalmeidalee/holdfast/releases/latest/download/";
 const KEY_MAGIC: &[u8; 8] = b"HFRELKEY";
 /// The only files a release may carry, so a manifest can never name a path of its own.
@@ -27,6 +29,15 @@ pub struct FileEntry {
     pub name: String,
     pub sha256: String,
     pub size: u64,
+}
+
+/// The trusted key. `black_box` keeps its bytes together in the program, where `check_build` looks for them.
+fn release_key() -> &'static [u8; 32] {
+    std::hint::black_box(&RELEASE_KEY)
+}
+
+pub fn built_as() -> &'static str {
+    std::hint::black_box(BUILT_AS).trim_start_matches("HOLDFAST-VERSION:").trim_end_matches(';')
 }
 
 /// "1.2.3" as numbers. Anything else is not a version Holdfast publishes.
@@ -63,12 +74,12 @@ fn verify(manifest: &[u8], signature: &[u8], key: &[u8; 32]) -> Result<Manifest,
 
 /// A newer signed release, if there is one. An error when it cannot be checked, never a silent "up to date".
 pub fn check() -> Result<Option<Manifest>, String> {
-    if RELEASE_KEY == [0; 32] {
+    if release_key() == &[0; 32] {
         return Err("app updates are not set up in this build".into());
     }
-    let manifest = update::download(&format!("{BASE}manifest.json"), "65536")?;
-    let signature = update::download(&format!("{BASE}manifest.sig"), "256")?;
-    let m = verify(&manifest, &signature, &RELEASE_KEY)?;
+    let manifest = update::download(&format!("{BASE}manifest.json"), "65536", "120")?;
+    let signature = update::download(&format!("{BASE}manifest.sig"), "256", "120")?;
+    let m = verify(&manifest, &signature, release_key())?;
     Ok(is_newer(&m.version, env!("CARGO_PKG_VERSION")).then_some(m))
 }
 
@@ -84,7 +95,7 @@ pub fn found() -> Option<String> {
 
 /// For the guard's daily check: notes a newer release and tells the user once per version.
 pub fn daily_check() {
-    if RELEASE_KEY == [0; 32] {
+    if release_key() == &[0; 32] {
         return;
     }
     match check() {
@@ -102,21 +113,44 @@ pub fn daily_check() {
 /// `after` (the caller) has exited: Windows will not replace a program that is running.
 pub fn install(m: &Manifest, after: u32) -> Result<(), String> {
     let dir = store::data_dir().join("update");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    store::refuse_links(&dir).map_err(|e| e.to_string())?;
+    // Half an hour, so that a slow connection can finish.
+    fetch(m, &dir, |f| update::download(&format!("{BASE}{}", f.name), &f.size.to_string(), "1800"))?;
+    win::hidden(dir.join("holdfast.exe")).args(["install", "--after", &after.to_string()]).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Fills `dir` with the files of `m` and nothing else: the new copy installs whatever AMSI provider lies beside it.
+fn fetch(m: &Manifest, dir: &Path, get: impl Fn(&FileEntry) -> Result<Vec<u8>, String>) -> Result<(), String> {
+    store::refuse_links(dir).map_err(|e| e.to_string())?;
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("the last update's files could not be cleared: {e}")),
+        _ => {}
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for f in &m.files {
-        let bytes = update::download(&format!("{BASE}{}", f.name), &f.size.to_string())?;
+        let bytes = get(f)?;
         if bytes.len() as u64 != f.size || store::hex(&Sha256::digest(&bytes)) != f.sha256.to_lowercase() {
             return Err(format!("the downloaded {} does not match the signed release, so nothing was changed", f.name));
         }
         store::write_atomic(&dir.join(&f.name), &bytes).map_err(|e| e.to_string())?;
     }
-    win::hidden(dir.join("holdfast.exe")).args(["install", "--after", &after.to_string()]).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// For `install --after <pid>`: waits up to a minute for that process to exit.
-pub fn wait_for_exit(pid: u32) {
+/// `install --after <pid>`: the new copy's side of an update. Nobody sees its output, so a failure goes to Activity,
+/// and the app reopens either way: the new one, or the old one that is still in place.
+pub fn take_over(pid: u32) -> Result<(), String> {
+    wait_for_exit(pid);
+    let done = guard::turn_on();
+    if let Err(e) = &done {
+        store::log_event("warning", format!("The Holdfast update did not finish: {e}. Close every Holdfast window and try again."));
+    }
+    let _ = std::process::Command::new(store::data_dir().join("Holdfast.exe")).spawn();
+    done
+}
+
+/// Waits up to a minute for that process to exit.
+fn wait_for_exit(pid: u32) {
     let start = std::time::Instant::now();
     while win::Process::open(pid).is_some() && start.elapsed() < std::time::Duration::from_secs(60) {
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -151,27 +185,43 @@ pub fn new_key(path: &Path) -> Result<String, String> {
     Ok(store::hex(SigningKey::from_bytes(seed).verifying_key().as_bytes()))
 }
 
+/// Fails unless the program was built as `version` and trusts `key`. Reads its bytes and never runs it: the signing key
+/// is within reach at that moment, and a build that turned out to be hostile could take it.
+fn check_build(exe: &[u8], version: &str, key: &[u8; 32]) -> Result<(), String> {
+    let holds = |needle: &[u8]| exe.windows(needle.len()).any(|w| w == needle);
+    if key == &[0; 32] {
+        return Err("RELEASE_KEY is not set in this program, so it cannot sign releases".into());
+    }
+    if !holds(format!("HOLDFAST-VERSION:{version};").as_bytes()) {
+        return Err(format!("holdfast.exe was not built as version {version}"));
+    }
+    if !holds(key) {
+        return Err("holdfast.exe does not trust this release key, so it could never update itself".into());
+    }
+    Ok(())
+}
+
 /// Signs the release in `dir` (holdfast.exe and, if present, holdfast_amsi.dll) as `version`, writing
 /// manifest.json and manifest.sig beside them.
 pub fn sign(key_path: &Path, dir: &Path, version_text: &str) -> Result<String, String> {
     version(version_text).ok_or("give the version as three numbers, such as 0.2.0")?;
-    let exe = dir.join("holdfast.exe");
-    // The program reports the version it was built as, so a release cannot be labelled as another one.
-    let built = std::process::Command::new(&exe).arg("version").output().map_err(|e| format!("{}: {e}", exe.display()))?;
-    let built = String::from_utf8_lossy(&built.stdout).trim().to_string();
-    if built != version_text {
-        return Err(format!("{} was built as version {built:?}, not {version_text}", exe.display()));
-    }
     let mut files = Vec::new();
     for name in FILES {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let bytes = match std::fs::read(dir.join(name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name != "holdfast.exe" => continue,
+            Err(e) => return Err(format!("{name} could not be read, so nothing was signed: {e}")),
+        };
+        if name == "holdfast.exe" {
+            check_build(&bytes, version_text, release_key())?;
+        }
         files.push(FileEntry { name: name.into(), sha256: store::hex(&Sha256::digest(&bytes)), size: bytes.len() as u64 });
     }
     let manifest = serde_json::to_vec_pretty(&Manifest { version: version_text.into(), files }).map_err(|e| e.to_string())?;
     let pass = vault::ask_passphrase("Release key passphrase: ")?;
     let seed = vault::open_small(KEY_MAGIC, pass.text()?, &std::fs::read(key_path).map_err(|e| e.to_string())?)?;
     let key = SigningKey::from_bytes(seed.0.as_slice().try_into().map_err(|_| "the key file holds the wrong size of key")?);
-    if RELEASE_KEY != [0; 32] && key.verifying_key().as_bytes() != &RELEASE_KEY {
+    if key.verifying_key().as_bytes() != release_key() {
         return Err("this is not the key installed copies trust, so they would refuse the release".into());
     }
     let signature = key.sign(&manifest);
@@ -232,6 +282,67 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"), "same");
         assert!(!is_newer("0.0.9", "0.1.0"), "downgrade");
         assert!(!is_newer("0.2", "0.1.0") && !is_newer("0.2.0-beta", "0.1.0") && !is_newer("v0.2.0", "0.1.0"));
+    }
+
+    #[test]
+    fn an_update_keeps_only_files_that_match_the_signed_release() {
+        let dir = std::env::temp_dir().join(format!("hf-release-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("holdfast_amsi.dll"), "left over").unwrap();
+        let mut m = release(&["holdfast.exe"]);
+        m.files[0].size = 4;
+        m.files[0].sha256 = store::hex(&Sha256::digest(b"good"));
+        for bad in [&b"evil"[..], b"goo", b"good!"] {
+            assert!(fetch(&m, &dir, |_| Ok(bad.to_vec())).unwrap_err().contains("does not match"));
+            assert!(!dir.join("holdfast.exe").exists());
+        }
+        fetch(&m, &dir, |_| Ok(b"good".to_vec())).unwrap();
+        assert_eq!(std::fs::read(dir.join("holdfast.exe")).unwrap(), b"good");
+        assert!(!dir.join("holdfast_amsi.dll").exists(), "a file the release does not list");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_build_of_that_version_with_the_same_key_is_signed() {
+        let key = [7; 32];
+        let build = [b"..HOLDFAST-VERSION:0.2.0;..".as_slice(), &key, b".."].concat();
+        check_build(&build, "0.2.0", &key).unwrap();
+        assert!(check_build(&build, "0.2", &key).is_err() && check_build(&build, "0.2.1", &key).is_err(), "another version");
+        assert!(check_build(&build, "0.2.0", &[8; 32]).is_err(), "another key");
+        assert!(check_build(&[build, vec![0; 64]].concat(), "0.2.0", &[0; 32]).is_err(), "no key");
+        // What check_build looks for really is in a compiled program.
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(built_as(), env!("CARGO_PKG_VERSION"));
+        assert!(me.windows(BUILT_AS.len()).any(|w| w == BUILT_AS.as_bytes()));
+    }
+
+    #[test]
+    fn a_failed_update_keeps_the_old_copy_and_says_so_in_activity() {
+        const CHILD: &str = "HOLDFAST_TAKE_OVER_TEST";
+        // The data folder comes from the environment, which all tests share, so this one runs again as its own process.
+        let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("hf-take-over-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let done = win::hidden(std::env::current_exe().unwrap())
+                .args(["--exact", "release::tests::a_failed_update_keeps_the_old_copy_and_says_so_in_activity"])
+                .env(CHILD, &root).env("HOLDFAST_DATA", root.join("data"))
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        assert!(store::data_dir().starts_with(&root));
+        // Stands in for an open Holdfast window: a running program, which Windows will not replace.
+        let installed = store::data_dir().join("Holdfast.exe");
+        std::fs::copy(win::system32("ping.exe"), &installed).unwrap();
+        let old = std::fs::read(&installed).unwrap();
+        let mut open = win::hidden(&installed).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let result = take_over(0);
+        open.kill().unwrap();
+        open.wait().unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), old);
+        assert!(store::recent_events(10).iter().any(|e| e.text.contains("update did not finish")));
     }
 
     #[test]

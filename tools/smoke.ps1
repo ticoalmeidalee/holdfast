@@ -23,6 +23,10 @@ try {
     Set-Content $listed "a harmless file listed as malware for this check, $root"
     (Get-FileHash $listed -Algorithm SHA256).Hash | Set-Content -Encoding ascii $hashes
 
+    # Signing reads the version from the file without running it, so an optimised build must still hold it.
+    $version = (& $Exe version | Out-String).Trim()
+    if ($version -and [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe)).Contains("HOLDFAST-VERSION:$version;")) { Write-Output "ok   states its version ($version)" }
+    else { Write-Output "FAIL the version '$version' is not readable in the file"; $failures++ }
     Check 'no rules is never clean' 2 @('scan', $clean)
     Check 'downloads its own rules' 0 @('update')
     Check 'clean file' 0 @('scan', '--fresh', $clean)

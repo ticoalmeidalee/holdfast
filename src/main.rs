@@ -119,28 +119,22 @@ fn main() -> ExitCode {
         })),
         "install" => {
             // An update hands over with --after <pid>: the old program must exit before it can be replaced.
-            if let [flag, pid] = rest
-                && flag == "--after"
-                && let Ok(pid) = pid.parse()
-            {
-                release::wait_for_exit(pid);
-            }
-            let done = guard::turn_on();
-            if done.is_ok() && !rest.is_empty() {
-                // After an update, reopen the app the user was in.
-                let _ = std::process::Command::new(store::data_dir().join("Holdfast.exe")).spawn();
-            }
+            let done = match rest {
+                [] => guard::turn_on(),
+                [flag, pid] if flag == "--after" => pid.parse::<u32>().map_err(|_| "not a process number".to_string()).and_then(release::take_over),
+                _ => Err("use holdfast install".into()),
+            };
             report(done.map(|()| println!("Holdfast is installed for this account and protection is on.")))
         }
         "version" => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!("{}", release::built_as());
             ExitCode::SUCCESS
         }
         "app-update" => report(release::check().and_then(|found| match found {
             None => Ok(println!("Holdfast {} is the latest version.", env!("CARGO_PKG_VERSION"))),
             Some(m) if rest.first().is_some_and(|a| a == "install") => {
                 release::install(&m, std::process::id())?;
-                Ok(println!("Holdfast {} is verified and installing. Protection restarts in a few seconds.", m.version))
+                Ok(println!("Holdfast {} is verified and installing. Close any open Holdfast window now. Holdfast reopens when it is done, and Activity shows any problem.", m.version))
             }
             Some(m) => Ok(println!("Holdfast {} is available. Run holdfast app-update install to install it.", m.version)),
         })),
