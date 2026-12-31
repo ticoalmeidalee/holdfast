@@ -30,15 +30,15 @@ pub fn run() -> Result<String, String> {
             message
         }
     };
-    let zip_bytes = download(RULES_URL, "104857600")?;
+    let zip_bytes = download(RULES_URL, "104857600", "120")?;
     update_rules(zip_bytes).map(|summary| format!("{summary}, {web}"))
 }
 
 fn refresh_domains() -> Result<(), String> {
-    let malware = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Malware", "8388608")?;
+    let malware = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Malware", "8388608", "120")?;
     let mut combined = String::from_utf8(malware).map_err(|e| e.to_string())?;
     // Merge the Scam/Phishing feed when reachable; Malware already covers core phishing too.
-    if let Ok(scam) = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Scam", "4194304")
+    if let Ok(scam) = download("https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Scam", "4194304", "120")
         && let Ok(text) = std::str::from_utf8(&scam)
         && crate::web::Domains::parse(text).is_ok()
     {
@@ -49,9 +49,9 @@ fn refresh_domains() -> Result<(), String> {
     store::write_atomic(&crate::web::path(), combined.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn download(url: &str, limit: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn download(url: &str, limit: &str, seconds: &str) -> Result<Vec<u8>, String> {
     let out = win::hidden(win::system32("curl.exe"))
-        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "120"])
+        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", seconds])
         .args(["--max-filesize", limit, url])
         .output()
         .map_err(|e| e.to_string())?;

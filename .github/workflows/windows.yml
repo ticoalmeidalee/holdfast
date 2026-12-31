@@ -33,3 +33,17 @@ jobs:
             target/release/holdfast.exe
             target/release/holdfast_amsi.dll
             target/release/SHA256SUMS.txt
+
+  # A fresh machine with only the finished files, the way a user gets them.
+  clean-vm:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: holdfast-windows-unsigned
+          path: download
+      - name: Run Holdfast on its own
+        shell: powershell
+        run: .\tools\smoke.ps1 download\holdfast.exe

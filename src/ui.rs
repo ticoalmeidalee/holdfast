@@ -1,7 +1,7 @@
 //! The app window. Slow work runs on threads and hands results back through `Shared`.
 use crate::engine::{Engine, Finding, Level};
 use crate::scan::Progress;
-use crate::{amsi, clam, driver, engine, firewall, guard, notifications, optimize, privacy, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
+use crate::{amsi, clam, driver, engine, firewall, guard, notifications, optimize, privacy, quarantine, release, rollback, scan, service, store, update, vault, vpn, web, win};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -476,6 +476,8 @@ struct Shared {
     access: Mutex<Option<Result<Vec<privacy::Access>, String>>>,
     /// Apps with updates waiting, read on demand from winget.
     updates: Mutex<Option<Result<Vec<privacy::Update>, String>>>,
+    /// Set once an update has been handed to the new copy, which replaces this one after it closes.
+    quit: AtomicBool,
     /// Tracks an active private password clipboard write so it clears after timeout, lock, or exit if unchanged.
     clipboard: SecretClipboard,
 }
@@ -1485,6 +1487,22 @@ impl App {
 
     fn home(&mut self, ui: &mut Ui) {
         let busy = self.busy();
+        if let Some(version) = release::found() {
+            card(ui, |ui| {
+                ui.label(RichText::new(format!("Holdfast {version} is available")).size(18.0).strong());
+                ui.label(RichText::new("It is signed by the Holdfast maintainer and checked before anything changes. Holdfast closes, updates and reopens; protection restarts within seconds.").color(SOFT));
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui.add(primary("Install update", SAFE)).clicked() {
+                        self.start("Downloading and checking the update", |s| {
+                            let m = release::check()?.ok_or("this copy is already up to date")?;
+                            release::install(&m, std::process::id())?;
+                            s.quit.store(true, Ordering::Relaxed);
+                            Ok(format!("Installing Holdfast {}", m.version))
+                        });
+                    }
+                });
+            });
+        }
         card(ui, |ui| {
             let (color, title, text) = self.home_protection_banner();
             ui.horizontal_wrapped(|ui| {
@@ -2593,6 +2611,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.refresh(ui.ctx());
+        if self.shared.quit.load(Ordering::Relaxed) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(if self.busy() { 150 } else { 1000 }));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(PAPER).inner_margin(Margin::same(24))).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -11,6 +11,7 @@ mod notifications;
 mod optimize;
 mod privacy;
 mod quarantine;
+mod release;
 mod rollback;
 mod scan;
 mod service;
@@ -42,6 +43,10 @@ const HELP: &str = "Holdfast antivirus
   holdfast updates              list installed apps with updates waiting (winget)
   holdfast install              install for this account, start protection now and at sign-in
   holdfast uninstall            remove the program, shortcut and sign-in entry (keeps vault and quarantine)
+  holdfast version              print this program's version
+  holdfast app-update [install] check for a signed newer version, and install it
+  holdfast release-key <path>   maintainers: make the release signing key (on an offline drive)
+  holdfast release-sign <key> <folder> <version>  maintainers: sign a release
   holdfast test-alert           show a harmless alert to check that pop-ups reach this desktop
   holdfast install-clamav       add the ClamAV engine
   holdfast add-hashes <file>    import SHA-256 hashes of known malware (text or CSV)
@@ -112,7 +117,37 @@ fn main() -> ExitCode {
                 println!("{}  {} -> {}  ({})", u.name, u.installed, u.available, u.id);
             }
         })),
-        "install" => report(guard::turn_on().map(|()| println!("Holdfast is installed for this account and protection is on."))),
+        "install" => {
+            // An update hands over with --after <pid>: the old program must exit before it can be replaced.
+            let done = match rest {
+                [] => guard::turn_on(),
+                [flag, pid] if flag == "--after" => pid.parse::<u32>().map_err(|_| "not a process number".to_string()).and_then(release::take_over),
+                _ => Err("use holdfast install".into()),
+            };
+            report(done.map(|()| println!("Holdfast is installed for this account and protection is on.")))
+        }
+        "version" => {
+            println!("{}", release::built_as());
+            ExitCode::SUCCESS
+        }
+        "app-update" => report(release::check().and_then(|found| match found {
+            None => Ok(println!("Holdfast {} is the latest version.", env!("CARGO_PKG_VERSION"))),
+            Some(m) if rest.first().is_some_and(|a| a == "install") => {
+                release::install(&m, std::process::id())?;
+                Ok(println!("Holdfast {} is verified and installing. Close any open Holdfast window now. Holdfast reopens when it is done, and Activity shows any problem.", m.version))
+            }
+            Some(m) => Ok(println!("Holdfast {} is available. Run holdfast app-update install to install it.", m.version)),
+        })),
+        "release-key" => match rest {
+            [path] => report(release::new_key(std::path::Path::new(path)).map(|public| {
+                println!("Release key created. Put this public key in RELEASE_KEY in src/release.rs:\n{public}");
+            })),
+            _ => report(Err("use holdfast release-key <path on the offline drive>".into())),
+        },
+        "release-sign" => match rest {
+            [key, dir, version] => report(release::sign(std::path::Path::new(key), std::path::Path::new(dir), version).map(|s| println!("{s}"))),
+            _ => report(Err("use holdfast release-sign <key file> <folder with holdfast.exe> <version>".into())),
+        },
         "uninstall" => {
             let result = install::uninstall();
             // Windows' installed-apps list starts this without a console, so the outcome needs a window there.

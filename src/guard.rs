@@ -75,12 +75,13 @@ pub fn turn_on() -> Result<(), String> {
         .args(["add", RUN_KEY, "/v", "Holdfast", "/t", "REG_SZ", "/f", "/d"])
         .arg(format!("\"{}\" guard", installed.display()))
         .output()
-        .map_err(err)?;
-    if !ok.status.success() {
-        return Err("could not add Holdfast to the sign-in programs".into());
-    }
+        .is_ok_and(|o| o.status.success());
+    // Started first, so that a missing sign-in entry does not leave this session unprotected too.
     win::hidden(&installed).arg("guard").spawn().map_err(err)?;
-    wait_until(true).then_some(()).ok_or("protection did not start".into())
+    if !wait_until(true) {
+        return Err("protection did not start".into());
+    }
+    ok.then_some(()).ok_or("protection is on, but Holdfast could not be added to the sign-in programs".into())
 }
 
 pub fn turn_off() -> Result<(), String> {
@@ -276,7 +277,13 @@ fn keep_updated(engine: &Shared, service: bool) {
     let mut clam_error = String::new();
     let mut use_clam = false;
     let mut told_stale = false;
+    // Not at once: sign-in is busy enough. The service never updates the app; the user does, from the app.
+    let mut next_release = Instant::now() + Duration::from_secs(600);
     loop {
+        if !service && Instant::now() >= next_release {
+            crate::release::daily_check();
+            next_release = Instant::now() + Duration::from_secs(24 * 3600);
+        }
         let mut reload = false;
         if Instant::now() >= next_prune {
             if let Err(e) = prune_log(&store::data_dir()) {
