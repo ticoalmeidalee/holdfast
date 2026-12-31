@@ -28,7 +28,8 @@ Licensed MIT (`LICENSE`, copyright ticoalmeidalee). Remote: `github.com/ticoalme
 - Driver tests use harmless files and test-only hashes so active scanners cannot take marker fixtures. After moving the checkout, rebuild the scan_cli integration test if it reports OS error 3. Cargo can retain the old executable path.
 
 ## Commands
-- `cargo test --workspace`, `cargo build --release --workspace`
+- Prefer CI for full builds and tests: the owner's PC is short on disk and `target/` reached 14 GB (2026-12-31). After an approved push, `gh workflow run windows.yml --ref <branch>`. Locally: `cargo test --workspace`, `cargo build --release --workspace`.
+- `tools/smoke.ps1 <holdfast.exe>` checks a finished build on any PC or VM (isolated data, no system changes); CI runs it on a fresh VM.
 - Window screenshot: build with `--features screenshot`, set `EFRAME_SCREENSHOT_TO=out.png`, optional `HOLDFAST_PAGE=dashboard|shields|vpn|vault|optimize|quarantine|activity`
 
 ## Traps

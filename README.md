@@ -32,6 +32,18 @@ An open-source antivirus and security suite for Windows 10 and 11 (x64) built in
 | **Privacy** | Zero accounts and zero telemetry; WireGuard VPN tunnel management via official WireGuard for Windows; offline Password Vault v2 (ML-KEM-768 + X25519 + AES-256-GCM, PBKDF2 600k) and password generator. |
 | **Extras** | Native desktop dashboard UI (Dashboard, Shields, VPN, Vault, Optimize, Quarantine, Activity), full CLI (`holdfast help`), reversible Startup & Junk Optimizer (24h+ temp cleanup, Task Manager StartupApproved + 32-bit WOW64 startup control with byte-exact backups), and a universal macOS/iOS SwiftUI client on a shared Rust core. |
 
+## Where it runs
+
+Holdfast runs entirely on the machine you install it on: your own PC, or a Windows cloud VM you control. There is no Holdfast server and it never connects to the maintainer's computer. Each copy downloads its own rules and blocklists straight from the projects listed under [Credits](#credits). Signed app updates come from this repository's GitHub releases once the first one is published.
+
+Until then, get the program one of these ways:
+
+- **Ready-made:** open the latest green [Windows build](https://github.com/ticoalmeidalee/holdfast/actions/workflows/windows.yml), sign in to GitHub and download `holdfast-windows-unsigned`.
+- **Your own build, without using your PC:** fork this repository, enable Actions, then run **Windows build** from the Actions tab. GitHub's machines compile it.
+- **Your own build, locally:** see [Build](#build).
+
+To check a copy on any PC or VM, run `powershell -ExecutionPolicy Bypass -File tools\smoke.ps1 <path to holdfast.exe>` from the repository. It scans in a throwaway folder and changes no system settings. CI runs the same check on a fresh Windows cloud VM after each build. It covers rule downloads and scanning, not the app window or the elevated shields.
+
 ## Quick start (Windows)
 
 Keep `holdfast_amsi.dll` next to `holdfast.exe` if you want AMSI script scanning. Because `holdfast.exe` is a windowed binary, pipe CLI commands to `Out-Host` in PowerShell so the terminal waits for output.
@@ -127,7 +139,7 @@ abuse.ch offers a large malware hash list with a free account. Download an expor
 
 ## Build
 
-- **Windows:** `cargo build --release --workspace` with the Rust MSVC toolchain. Outputs are `target\release\holdfast.exe` and `target\release\holdfast_amsi.dll`. See [driver/README.md](driver/README.md) for the Windows 10 and 11 WDK kernel minifilter build and signing checklist.
+- **Windows:** `cargo build --release --workspace` with the Rust MSVC toolchain. Outputs are `target\release\holdfast.exe` and `target\release\holdfast_amsi.dll`. Build output can grow to many gigabytes; `cargo clean` removes it. See [driver/README.md](driver/README.md) for the Windows 10 and 11 WDK kernel minifilter build and signing checklist.
 - **macOS & iOS:** On a Mac with Xcode 16+ and Rust, run `sh apple/build-core.sh` and build `apple/Holdfast.xcodeproj` (details in [apple/README.md](apple/README.md)).
 
 ## Credits
