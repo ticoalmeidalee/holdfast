@@ -11,7 +11,7 @@ use std::time::Duration;
 
 /// Set once by the service, whose alerts go to the feed instead of a desktop.
 pub static AS_SERVICE: AtomicBool = AtomicBool::new(false);
-const APP_ID: &str = "Holdfast.Security";
+pub const APP_ID: &str = "Holdfast.Security";
 const FEED_LINES: usize = 200;
 /// A guard that starts late shows what it missed for this long, so a restart does not flood the screen.
 const REPLAY_SECS: u64 = 24 * 3600;
@@ -250,17 +250,8 @@ fn register() {
         let _ = store::write_atomic(&icon, include_bytes!("../docs/brand/icon.png"));
     }
     let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
-    set_string(&key, "DisplayName", "Holdfast");
-    set_string(&key, "IconUri", &icon.to_string_lossy());
-}
-
-fn set_string(key: &str, name: &str, value: &str) {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-    let data = win::wide(value);
-    // SAFETY: all three strings end in zero, and the size covers the value with its terminator.
-    unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, win::wide(key).as_ptr(), win::wide(name).as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32);
-    }
+    win::set_user_string(&key, "DisplayName", "Holdfast");
+    win::set_user_string(&key, "IconUri", &icon.to_string_lossy());
 }
 
 #[cfg(test)]

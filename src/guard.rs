@@ -51,14 +51,20 @@ pub fn turn_on() -> Result<(), String> {
     let me = std::env::current_exe().map_err(err)?;
     if me != installed {
         stop()?;
-        store::write_atomic(&installed, &fs::read(me).map_err(err)?).map_err(err)?;
+        store::write_atomic(&installed, &fs::read(&me).map_err(err)?).map_err(err)?;
+        // The AMSI provider and the service installer look for it beside the program.
+        let dll = me.with_file_name("holdfast_amsi.dll");
+        if dll.is_file() {
+            store::write_atomic(&installed.with_file_name("holdfast_amsi.dll"), &fs::read(dll).map_err(err)?).map_err(err)?;
+        }
     }
+    crate::install::register(&installed);
     let ok = win::hidden(win::system32("reg.exe"))
         .args(["add", RUN_KEY, "/v", "Holdfast", "/t", "REG_SZ", "/f", "/d"])
         .arg(format!("\"{}\" guard", installed.display()))
-        .status()
+        .output()
         .map_err(err)?;
-    if !ok.success() {
+    if !ok.status.success() {
         return Err("could not add Holdfast to the sign-in programs".into());
     }
     win::hidden(&installed).arg("guard").spawn().map_err(err)?;

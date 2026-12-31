@@ -6,6 +6,7 @@ mod driver;
 mod engine;
 mod firewall;
 mod guard;
+mod install;
 mod notifications;
 mod optimize;
 mod privacy;
@@ -39,6 +40,8 @@ const HELP: &str = "Holdfast antivirus
   holdfast update               download the latest detection rules
   holdfast privacy              list apps that used the camera or microphone (Unix time of last use)
   holdfast updates              list installed apps with updates waiting (winget)
+  holdfast install              install for this account, start protection now and at sign-in
+  holdfast uninstall            remove the program, shortcut and sign-in entry (keeps vault and quarantine)
   holdfast test-alert           show a harmless alert to check that pop-ups reach this desktop
   holdfast install-clamav       add the ClamAV engine
   holdfast add-hashes <file>    import SHA-256 hashes of known malware (text or CSV)
@@ -109,6 +112,16 @@ fn main() -> ExitCode {
                 println!("{}  {} -> {}  ({})", u.name, u.installed, u.available, u.id);
             }
         })),
+        "install" => report(guard::turn_on().map(|()| println!("Holdfast is installed for this account and protection is on."))),
+        "uninstall" => {
+            let result = install::uninstall();
+            // Windows' installed-apps list starts this without a console, so the outcome needs a window there.
+            if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+                let text = win::wide(result.as_ref().map_or_else(|e| format!("Holdfast was not uninstalled: {e}."), Clone::clone));
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), win::wide("Holdfast").as_ptr(), 0) };
+            }
+            report(result.map(|s| println!("{s}")))
+        }
         "test-alert" => report(notifications::test().map(|()| println!("Alert sent. If no pop-up appeared, check Focus assist and Holdfast in Windows notification settings."))),
         "install-clamav" => report(clam::install(&|s| println!("{s}..."))),
         "guard" => {

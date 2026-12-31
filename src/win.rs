@@ -256,3 +256,18 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+/// Sets a text value under HKEY_CURRENT_USER, creating the key. Returns whether Windows took it.
+pub fn set_user_string(key: &str, name: &str, value: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let data = wide(value);
+    // SAFETY: all three strings end in zero, and the size covers the value with its terminator.
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) == 0 }
+}
+
+/// Deletes a key under HKEY_CURRENT_USER with everything in it. A key that is already gone counts as done.
+pub fn delete_user_key(key: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    // SAFETY: the string ends in zero.
+    matches!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) }, 0 | 2)
+}

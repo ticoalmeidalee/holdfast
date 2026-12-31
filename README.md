@@ -36,7 +36,7 @@ An open-source antivirus and security suite for Windows 10 and 11 (x64) built in
 
 Keep `holdfast_amsi.dll` next to `holdfast.exe` if you want AMSI script scanning. Because `holdfast.exe` is a windowed binary, pipe CLI commands to `Out-Host` in PowerShell so the terminal waits for output.
 
-1. **Launch the UI and turn protection on** (downloads YARA rules and domain blocklists, installs to `%LOCALAPPDATA%\Holdfast`, and starts the guard at sign-in):
+1. **Launch the UI and turn protection on.** This installs Holdfast for your account in `%LOCALAPPDATA%\Holdfast` (no administrator needed), adds a Start menu shortcut and an entry in **Settings > Apps**, starts the guard and its tray icon at sign-in, and downloads YARA rules and domain blocklists. Running a newer `holdfast.exe` and pressing **Turn on** again upgrades it. `holdfast install` does the same from a script, and uninstalling from **Settings > Apps** (or `holdfast uninstall`) removes the program but keeps your vault and quarantine:
    ```powershell
    .\holdfast.exe
    ```
