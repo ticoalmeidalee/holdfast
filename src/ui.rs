@@ -476,6 +476,7 @@ struct Shared {
 }
 
 struct App {
+    logo: Option<egui::TextureHandle>,
     page: Page,
     filter: ActivityFilter,
     shared: Arc<Shared>,
@@ -530,8 +531,11 @@ impl Drop for App {
 }
 
 pub fn run() -> Result<(), String> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../docs/brand/icon.png"))
+        .map_err(|e| e.to_string())?;
+    let logo = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 700.0]).with_min_inner_size([640.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size([960.0, 700.0]).with_min_inner_size([640.0, 480.0]),
         #[cfg(feature = "screenshot")] // eframe can only save screenshots with this renderer.
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -548,7 +552,9 @@ pub fn run() -> Result<(), String> {
             Ok("activity") => Page::Activity,
             _ => Page::Home,
         };
-        Ok(Box::new(App::new(page)))
+        let mut app = App::new(page);
+        app.logo = Some(cc.egui_ctx.load_texture("Holdfast", logo, egui::TextureOptions::LINEAR));
+        Ok(Box::new(app))
     }))
     .map_err(|e| e.to_string())
 }
@@ -556,6 +562,7 @@ pub fn run() -> Result<(), String> {
 impl App {
     fn new(page: Page) -> Self {
         Self {
+            logo: None,
             page,
             filter: ActivityFilter::All,
             shared: Arc::default(),
@@ -959,7 +966,7 @@ impl App {
         }
         let any_guard = self.protected || self.service_running;
         match (self.service_running, self.protected, self.rules) {
-            (true, _, _) => (INK, "Windows service is running", "The service uses its own detection rules and quarantine. This window shows your account’s rules and scans."),
+            (true, _, _) => (INK, "Windows service is running", "The service uses its own detection rules and quarantine. This window shows your accountâ€™s rules and scans."),
             (false, true, true) => (INK, "Background guard is running", "Run a scan to check that your detection rules load correctly."),
             (_, _, false) if any_guard => (WARN, "Protection is on, rules are missing", "Download the detection rules to catch real malware."),
             _ => (ALERT, "Protection is off", "Holdfast only checks files when you run a scan."),
@@ -2475,8 +2482,11 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(Duration::from_millis(if self.busy() { 150 } else { 1000 }));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(PAPER).inner_margin(Margin::same(24))).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                if let Some(logo) = &self.logo {
+                    ui.image((logo.id(), egui::vec2(30.0, 30.0)));
+                }
                 ui.label(RichText::new("Holdfast").size(20.0).strong());
-                ui.add_space(16.0);
+                ui.add_space(4.0);
                 let kept = self.quarantine_tab_label();
                 for (page, name) in [
                     (Page::Home, "Home"),

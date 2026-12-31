@@ -1,4 +1,4 @@
-# Holdfast
+<h1><img src="docs/brand/holdfast.png" width="48" align="absmiddle" alt=""> Holdfast</h1>
 
 [![macOS build](https://github.com/ticoalmeidalee/holdfast/actions/workflows/macos.yml/badge.svg)](https://github.com/ticoalmeidalee/holdfast/actions/workflows/macos.yml)
 [![License: MIT](https://img.shields.io/github/license/ticoalmeidalee/holdfast)](LICENSE)
@@ -7,7 +7,9 @@ An open-source antivirus and security suite for Windows 10 and 11 (x64) built in
 
 ![Holdfast dashboard](docs/dashboard.png)
 
-*The dashboard in its initial state. Statuses fill in once protection is turned on; until then it honestly shows `Checking...` rather than guessing.*
+*Captured at startup while Holdfast checks protection status.*
+
+[Home](docs/home.png) | [Shields](docs/shields.png) | [Password Vault](docs/vault.png)
 
 ## What this is / What this is not
 
