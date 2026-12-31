@@ -1,7 +1,7 @@
 //! The app window. Slow work runs on threads and hands results back through `Shared`.
 use crate::engine::{Engine, Finding, Level};
 use crate::scan::Progress;
-use crate::{amsi, clam, driver, engine, firewall, guard, optimize, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
+use crate::{amsi, clam, driver, engine, firewall, guard, optimize, privacy, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -301,6 +301,7 @@ enum Page {
     Vpn,
     Vault,
     Optimize,
+    Privacy,
     Quarantine,
     Activity,
 }
@@ -471,6 +472,10 @@ struct Shared {
     clear_vault_draft: AtomicBool,
     /// Cached optimizer junk scan result.
     junk: Mutex<Option<Result<optimize::JunkReport, String>>>,
+    /// Camera and microphone use, read on demand.
+    access: Mutex<Option<Result<Vec<privacy::Access>, String>>>,
+    /// Apps with updates waiting, read on demand from winget.
+    updates: Mutex<Option<Result<Vec<privacy::Update>, String>>>,
     /// Tracks an active private password clipboard write so it clears after timeout, lock, or exit if unchanged.
     clipboard: SecretClipboard,
 }
@@ -548,6 +553,7 @@ pub fn run() -> Result<(), String> {
             Ok("vpn") => Page::Vpn,
             Ok("vault") => Page::Vault,
             Ok("optimize") => Page::Optimize,
+            Ok("privacy") => Page::Privacy,
             Ok("quarantine") => Page::Quarantine,
             Ok("activity") => Page::Activity,
             _ => Page::Home,
@@ -2175,6 +2181,80 @@ impl App {
         });
     }
 
+    fn privacy_page(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+        card(ui, |ui| {
+            ui.label(RichText::new("Camera and Microphone").size(18.0).strong());
+            ui.label(RichText::new("Apps that used your camera or microphone on this account, from Windows' own privacy records. Change access in Windows Settings > Privacy.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.add(primary("Check camera and microphone", SAFE)).clicked() {
+                    let shared = self.shared.clone();
+                    self.start("Reading camera and microphone use", move |_| {
+                        let res = privacy::access();
+                        let text = res.as_ref().map(|f| format!("{} app(s) have used the camera or microphone", f.len())).map_err(Clone::clone);
+                        *shared.access.lock().unwrap() = Some(res);
+                        text
+                    });
+                }
+            });
+            match self.shared.access.lock().unwrap().as_ref() {
+                None => {}
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small().color(ALERT));
+                }
+                Some(Ok(found)) if found.is_empty() => {
+                    ui.label(RichText::new("No app has used the camera or microphone on this account.").small().color(SOFT));
+                }
+                Some(Ok(found)) => {
+                    for a in found {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            let when = if a.in_use { RichText::new("in use now").strong().color(ALERT) } else { RichText::new(ago(a.last_used)).color(SOFT) };
+                            ui.label(RichText::new(a.device).strong());
+                            ui.label(when);
+                            ui.label(RichText::new(&a.app).small());
+                        });
+                    }
+                }
+            }
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("App Updates").size(18.0).strong());
+            ui.label(RichText::new("Installed apps with a newer version available. Outdated apps are a common way in for attacks. Update them from each app or with winget.").color(SOFT));
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.add(primary("Check for outdated apps", SAFE)).clicked() {
+                    let shared = self.shared.clone();
+                    self.start("Asking winget for app updates", move |_| {
+                        let res = privacy::updates();
+                        let text = res.as_ref().map(|f| format!("{} app(s) have updates waiting", f.len())).map_err(Clone::clone);
+                        *shared.updates.lock().unwrap() = Some(res);
+                        text
+                    });
+                }
+            });
+            match self.shared.updates.lock().unwrap().as_ref() {
+                None => {}
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small().color(ALERT));
+                }
+                Some(Ok(found)) if found.is_empty() => {
+                    ui.label(RichText::new("Every app winget knows about is up to date.").small().color(SAFE));
+                }
+                Some(Ok(found)) => {
+                    for u in found {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&u.name).strong());
+                            ui.label(RichText::new(format!("{} -> {}", u.installed, u.available)).color(SOFT));
+                            ui.label(RichText::new(&u.id).small().color(SOFT));
+                        });
+                    }
+                }
+            }
+        });
+    }
+
     fn optimize_page(&mut self, ui: &mut Ui) {
         let busy = self.busy();
 
@@ -2495,6 +2575,7 @@ impl eframe::App for App {
                     (Page::Vpn, "VPN"),
                     (Page::Vault, "Vault"),
                     (Page::Optimize, "Optimize"),
+                    (Page::Privacy, "Privacy"),
                     (Page::Quarantine, kept.as_str()),
                     (Page::Activity, "Activity"),
                 ] {
@@ -2523,6 +2604,7 @@ impl eframe::App for App {
                 Page::Vpn => self.vpn_page(ui),
                 Page::Vault => self.vault_page(ui),
                 Page::Optimize => self.optimize_page(ui),
+                Page::Privacy => self.privacy_page(ui),
                 Page::Quarantine => self.quarantine_page(ui),
                 Page::Activity => self.activity(ui),
             });

@@ -8,6 +8,7 @@ mod firewall;
 mod guard;
 mod notifications;
 mod optimize;
+mod privacy;
 mod quarantine;
 mod rollback;
 mod scan;
@@ -35,6 +36,8 @@ const HELP: &str = "Holdfast antivirus
       --fresh                   ignore results remembered from earlier scans
   holdfast quick                scan the places malware usually lands (reports only)
   holdfast update               download the latest detection rules
+  holdfast privacy              list apps that used the camera or microphone (Unix time of last use)
+  holdfast updates              list installed apps with updates waiting (winget)
   holdfast test-alert           show a harmless alert to check that pop-ups reach this desktop
   holdfast install-clamav       add the ClamAV engine
   holdfast add-hashes <file>    import SHA-256 hashes of known malware (text or CSV)
@@ -91,6 +94,20 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "scan" | "quick" => scan_command(&args[0], rest),
         "update" => report(update::run().map(|s| println!("{s}"))),
+        "privacy" => report(privacy::access().map(|found| {
+            if found.is_empty() {
+                println!("No app has used the camera or microphone on this account.");
+            }
+            for a in found {
+                println!("{:10} {:6} {}  {}", a.device, if a.in_use { "IN USE" } else { "" }, a.last_used, a.app);
+            }
+        })),
+        "updates" => report(privacy::updates().map(|found| {
+            println!("{} app(s) have updates waiting", found.len());
+            for u in found {
+                println!("{}  {} -> {}  ({})", u.name, u.installed, u.available, u.id);
+            }
+        })),
         "test-alert" => report(notifications::test().map(|()| println!("Alert sent. If no pop-up appeared, check Focus assist and Holdfast in Windows notification settings."))),
         "install-clamav" => report(clam::install(&|s| println!("{s}..."))),
         "guard" => {

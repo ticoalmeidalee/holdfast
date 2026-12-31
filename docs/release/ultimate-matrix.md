@@ -22,10 +22,10 @@ Coverage today: 0 of 30 rows pass.
 | 12 | Email and message scam protection | all | none | missing | Task 10 |
 | 13 | AI scam assistant | all | none | missing | Task 10, separate privacy and safety review |
 | 14 | Firewall | Win | `firewall.rs` | partial | Interactive per-app decisions, Task 9 |
-| 15 | Webcam protection | Win, Mac | none | missing | Task 9 |
-| 16 | Microphone monitoring | Win, Mac | none | missing | Task 9 |
+| 15 | Webcam protection | Win, Mac | Privacy page: which apps used the camera, and when | partial | Visibility only; blocking is not built |
+| 16 | Microphone monitoring | Win, Mac | Privacy page: which apps used the microphone, and when | built | `privacy::tests`; live alert on new use not built |
 | 17 | Secure banking browser | Win | none | missing | Task 9 |
-| 18 | Vulnerability assessment | Win | none | missing | Task 9 |
+| 18 | Vulnerability assessment | Win | Privacy page: outdated apps via winget | partial | Outdated apps only; no CVE matching or Windows settings audit |
 | 19 | Wi-Fi security advisor | Win | none | missing | Task 9 |
 | 20 | Password manager | all | offline vault (`vault.rs`) | partial | Autofill, sync, extensions, Task 11 |
 | 21 | Unlimited VPN service | all | user-supplied WireGuard (`vpn.rs`) | partial | Managed servers cost money, Task 11 |
