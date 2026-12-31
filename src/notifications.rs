@@ -58,14 +58,31 @@ pub fn notify(alert: Alert) {
     }
 }
 
-fn feed_path() -> io::Result<PathBuf> {
-    // Only administrators can write here, so nobody else can add to or fake the feed.
-    Ok(win::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?.join("Holdfast").join("alerts.log"))
+/// Only administrators can write here, so nobody else can add to or fake the feed. One empty file per alert, named
+/// for it: a user holding an old one open cannot stop new ones the way a shared file could be locked.
+fn feed_dir() -> io::Result<PathBuf> {
+    let dir = win::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?.join("Holdfast").join("alerts");
+    store::refuse_links(&dir)?;
+    Ok(dir)
 }
 
-/// One alert per line: sequence number, Unix time, code.
+/// The alert names in the feed, one per line.
+fn read_feed() -> io::Result<String> {
+    read_names(&feed_dir()?)
+}
+
+fn read_names(dir: &std::path::Path) -> io::Result<String> {
+    let mut text = String::new();
+    for entry in fs::read_dir(dir)? {
+        text += &entry?.file_name().to_string_lossy();
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// One alert per line: sequence number, Unix time, code. Oldest first.
 fn parse(text: &str) -> Vec<(u64, u64, Alert)> {
-    text.lines()
+    let mut entries: Vec<_> = text.lines()
         .filter_map(|line| {
             let mut parts = line.split(' ').map(str::parse::<u64>);
             let (Some(Ok(seq)), Some(Ok(time)), Some(Ok(code)), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
@@ -73,25 +90,36 @@ fn parse(text: &str) -> Vec<(u64, u64, Alert)> {
             };
             Some((seq, time, Alert::from_code(u8::try_from(code).ok()?)?))
         })
-        .collect()
+        .collect();
+    entries.sort_unstable_by_key(|e| e.0);
+    entries
 }
 
-/// The feed with `alert` added, keeping the newest lines.
-fn append(text: &str, alert: Alert, now: u64) -> String {
-    let mut entries = parse(text);
+/// The name of the next alert, and the old ones to delete so that the newest `FEED_LINES` stay.
+fn append(text: &str, alert: Alert, now: u64) -> (String, Vec<String>) {
+    let entries = parse(text);
     let seq = entries.last().map_or(1, |e| e.0 + 1);
-    entries.push((seq, now, alert));
-    let skip = entries.len().saturating_sub(FEED_LINES);
-    entries[skip..].iter().map(|(seq, time, alert)| format!("{seq} {time} {}\n", alert.code())).collect()
+    let name = |(seq, time, alert): &(u64, u64, Alert)| format!("{seq} {time} {}", alert.code());
+    let drop = entries.len().saturating_sub(FEED_LINES - 1);
+    (name(&(seq, now, alert)), entries[..drop].iter().map(name).collect())
 }
 
 fn record(alert: Alert) -> io::Result<()> {
     static WRITING: Mutex<()> = Mutex::new(());
     let _one = WRITING.lock().unwrap();
-    let path = feed_path()?;
-    store::refuse_links(&path)?;
-    let old = fs::read_to_string(&path).unwrap_or_default();
-    store::write_atomic(&path, append(&old, alert, store::now()).as_bytes())
+    record_in(&feed_dir()?, alert)
+}
+
+fn record_in(dir: &std::path::Path, alert: Alert) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    // A feed that cannot be read is an error, never an empty one: numbering again from 1 would hide later alerts.
+    let (name, old) = append(&read_names(dir)?, alert, store::now());
+    fs::File::create_new(dir.join(name))?;
+    for name in old {
+        // One a user holds open goes next time.
+        let _ = fs::remove_file(dir.join(name));
+    }
+    Ok(())
 }
 
 /// Alerts after `seen` that are recent enough to show, oldest first.
@@ -104,10 +132,12 @@ fn unseen(text: &str, seen: u64, now: u64) -> Vec<(u64, Alert)> {
 pub fn follow_service(stop: &AtomicBool) {
     let seen_path = store::data_dir().join("alerts-seen");
     let read_seen = || fs::read_to_string(&seen_path).ok().and_then(|s| s.trim().parse::<u64>().ok());
-    let feed = || feed_path().and_then(|p| store::refuse_links(&p).and_then(|()| fs::read_to_string(&p))).unwrap_or_default();
+    let feed = || read_feed().unwrap_or_default();
     // A first start begins at the end: alerts from before this user ever ran Holdfast are not news.
     let mut seen = read_seen().unwrap_or_else(|| parse(&feed()).last().map_or(0, |e| e.0));
-    let mut was_running = crate::service::running();
+    // Upgrades and uninstalls stop the service for a few seconds on purpose, so only a longer stop is news.
+    let mut stopped_since = (!crate::service::running()).then(std::time::Instant::now);
+    let mut told_stopped = true;
     while !stop.load(Relaxed) {
         // A feed rebuilt after reinstalling starts again at 1.
         let text = feed();
@@ -119,11 +149,15 @@ pub fn follow_service(stop: &AtomicBool) {
             seen = seq;
             let _ = store::write_atomic(&seen_path, seen.to_string().as_bytes());
         }
-        let running = crate::service::running();
-        if was_running && !running && crate::service::is_installed() {
-            notify(Alert::ServiceStopped);
+        if crate::service::running() {
+            (stopped_since, told_stopped) = (None, false);
+        } else {
+            let since = *stopped_since.get_or_insert_with(std::time::Instant::now);
+            if !told_stopped && since.elapsed() > Duration::from_secs(30) && crate::service::is_installed() {
+                notify(Alert::ServiceStopped);
+                told_stopped = true;
+            }
         }
-        was_running = running;
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -183,14 +217,32 @@ mod tests {
 
     #[test]
     fn the_feed_numbers_alerts_and_keeps_the_newest() {
-        let mut feed = String::new();
+        let mut names: Vec<String> = Vec::new();
         for _ in 0..FEED_LINES + 5 {
-            feed = append(&feed, Alert::Quarantined, 1000);
+            let (name, old) = append(&names.join("\n"), Alert::Quarantined, 1000);
+            names.retain(|n| !old.contains(n));
+            names.push(name);
+            // The folder lists names in any order.
+            names.reverse();
         }
-        let entries = parse(&feed);
+        let entries = parse(&names.join("\n"));
         assert_eq!(entries.len(), FEED_LINES);
         assert_eq!(entries.first().unwrap().0, 6);
         assert_eq!(entries.last().unwrap().0, FEED_LINES as u64 + 5);
+    }
+
+    #[test]
+    fn a_user_holding_an_alert_open_cannot_stop_the_next_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("holdfast-feed-{}", std::process::id()));
+        record_in(&dir, Alert::Quarantined).unwrap();
+        let first = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&first).unwrap();
+        record_in(&dir, Alert::NotRemoved).unwrap();
+        let seqs: Vec<_> = parse(&read_names(&dir).unwrap()).iter().map(|e| (e.0, e.2)).collect();
+        assert_eq!(seqs, [(1, Alert::Quarantined), (2, Alert::NotRemoved)]);
+        drop(held);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

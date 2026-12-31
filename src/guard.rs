@@ -210,7 +210,7 @@ pub fn run_as(service: bool) -> Result<(), String> {
     let shared = engine.clone();
     std::thread::spawn(move || watch_processes(&shared, service));
     let shared = engine.clone();
-    std::thread::spawn(move || keep_updated(&shared));
+    std::thread::spawn(move || keep_updated(&shared, service));
     let dns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if !service {
         let stop = dns_stop.clone();
@@ -249,7 +249,7 @@ fn current(engine: &Shared) -> Arc<Engine> {
 }
 
 /// Starts ClamAV, refreshes definitions daily and swaps in a new engine whenever detection data changes.
-fn keep_updated(engine: &Shared) {
+fn keep_updated(engine: &Shared, service: bool) {
     let mut next_update = Instant::now();
     let mut next_clam = Instant::now();
     let mut next_prune = Instant::now();
@@ -285,7 +285,8 @@ fn keep_updated(engine: &Shared) {
             }
             // Once per stretch of failures, so an offline PC is not nagged every hour.
             let stale = update::is_stale();
-            if stale && !told_stale {
+            // While the service runs, its own alert reaches this desktop through the feed.
+            if stale && !told_stale && !defer_to_service(service, crate::service::running) {
                 notifications::notify(Alert::DefinitionsStale);
             }
             told_stale = stale;

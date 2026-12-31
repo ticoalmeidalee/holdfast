@@ -26,7 +26,7 @@ Roadmap and task numbers: [replacement plan](../superpowers/plans/2026-12-31-hol
 
 ## Decision B: full Ultimate replacement
 
-Tracked feature by feature in [ultimate-matrix.md](ultimate-matrix.md). Open until every row passes on each applicable platform.
+The full launch checklist is in [launch.md](launch.md). Tracked feature by feature in [ultimate-matrix.md](ultimate-matrix.md). Open until every row passes on each applicable platform.
 
 ## Decision C: demonstrated superiority
 

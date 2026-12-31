@@ -328,7 +328,7 @@ fn uninstall_now() -> io::Result<()> {
     let exe = installed_exe()?;
     let _ = retry(|| std::fs::remove_file(&exe));
     let _ = std::fs::remove_file(kept_exe(&exe));
-    let _ = std::fs::remove_file(exe.with_file_name("alerts.log"));
+    let _ = std::fs::remove_dir_all(exe.with_file_name("alerts"));
     let _ = std::fs::remove_dir(exe.parent().unwrap());
     if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) }
 }

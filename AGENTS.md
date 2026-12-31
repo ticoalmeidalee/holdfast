@@ -43,4 +43,4 @@ Licensed MIT (`LICENSE`, copyright ticoalmeidalee). Remote: `github.com/ticoalme
   write the first gains full control, and one who can read the second can lock `guard.lock` and keep the guard from starting.
 - Delete threats through the open handle (`win::delete_open`), never by path: the service could be tricked into deleting other files.
 - "Incomplete" must never be shown as clean.
-- Alerts are fixed codes (`notifications.rs`), never free text: Windows keeps toast history. The service (session 0) cannot show toasts, so it appends codes to `Program Files\Holdfast\alerts.log` (admin-write only) and each user's guard relays them. `holdfast test-alert` checks delivery.
+- Alerts are fixed codes (`notifications.rs`), never free text: Windows keeps toast history. The service (session 0) cannot show toasts, so it creates one empty file per alert in `Program Files\Holdfast\alerts\` (admin-write only; a shared file could be locked by any user) and each user's guard relays them. `holdfast test-alert` checks delivery.
