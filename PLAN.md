@@ -2,6 +2,8 @@
 
 Holdfast is an original Windows antivirus project. The goal is to protect a PC independently. For now, keep an established primary antivirus active alongside Holdfast.
 
+See the [open-source replacement roadmap](docs/superpowers/plans/2026-12-31-holdfast-replacement.md) for release decisions, comparison targets and the work beyond these Windows checks.
+
 ## Current progress
 
 | Stage | Evidence | Still open |
