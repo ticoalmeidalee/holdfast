@@ -1,0 +1,30 @@
+name: Bug or help request
+description: Something in Holdfast did not work as expected
+body:
+  - type: markdown
+    attributes:
+      value: "Security vulnerability? Do not file it here. Use **Security > Report a vulnerability** (see SECURITY.md). Never attach live malware or personal files."
+  - type: input
+    id: version
+    attributes:
+      label: Holdfast revision or release
+      placeholder: e.g. dd58356 or v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      placeholder: e.g. Windows 10 22H2 (19045.5000)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did, what you expected, what happened
+    validations:
+      required: true
+  - type: textarea
+    id: activity
+    attributes:
+      label: Related Activity page lines (remove names and paths you do not want public)

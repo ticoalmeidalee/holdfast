@@ -20,9 +20,9 @@ Engineering:
 - [ ] Publish a GitHub release with the unsigned binaries, `SHA256SUMS.txt`, release notes and a clear "companion, not a replacement" statement.
 
 Owner decisions:
-- [ ] Pick the update-signing approach for Task 4: who holds the release key, where it lives (hardware key or offline machine) and where manifests are hosted (GitHub Releases is enough to start). Signed, rollback-safe updates should ship before any public "auto-update" promise.
-- [ ] Turn on GitHub private vulnerability reporting, which `SECURITY.md` points to.
-- [ ] Decide the support channel (GitHub Issues or Discussions) and the response time you can commit to.
+- [x] Update-signing key (Task 4): decided 2026-12-31. The release key lives only on the owner's offline E: drive and is created there directly; CI never holds it. Manifests are hosted on GitHub Releases. Signed, rollback-safe updates ship before any public "auto-update" promise.
+- [x] GitHub private vulnerability reporting is on (2026-12-31).
+- [x] Support channel: GitHub Issues, with a bug template that sends vulnerabilities to private reporting. Still to decide: the response time to promise.
 
 ## Launch 2: primary antivirus (months, real money and approvals)
 
