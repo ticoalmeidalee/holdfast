@@ -112,14 +112,14 @@ See [PLAN.md](PLAN.md) and [apple/README.md](apple/README.md) for details.
 
 ## Replacing your primary antivirus
 
-Do this per machine, in order, and **keep the old antivirus active until step 4 passes**:
+**Not yet.** Holdfast runs as a companion next to your current antivirus until every gate in [docs/release/readiness.md](docs/release/readiness.md) passes. Do not uninstall your current antivirus.
 
-1. In a disposable Windows VM (not your daily machine), run `tools/verify-guest.ps1` from an elevated prompt. It automates the Stage 2 checklist in [PLAN.md](PLAN.md) and prints the manual remainder (reboots, UAC, checkpoint revert). `-DryRun` inspects without changing anything.
-2. Uninstall the old antivirus with its official uninstaller, reboot, and confirm no leftover service, driver, or scheduled task.
-3. Install Holdfast: put `holdfast.exe` and `holdfast_amsi.dll` in a stable folder, run it, press **Turn on**, then install the service from **Shields** (or `holdfast install-service`). Reboot.
-4. Run `tools/verify-guest.ps1` again against the installed state and confirm every check passes.
+What you can do today:
 
-Until step 4 passes on a machine, treat Holdfast as secondary. Builds are not code-signed yet, so SmartScreen warns on fresh PCs; code signing, the ELAM boot driver, and the Microsoft-assigned minifilter altitude are the remaining external gates (see [PLAN.md](PLAN.md) Stage 3 blockers).
+1. Keep your current antivirus active and run Holdfast alongside it: scans, the per-user guard, quarantine, vault and optimizer.
+2. In a disposable Windows VM (not your daily machine), run `tools/verify-guest.ps1 -Release` from an elevated prompt. It exits 0 only when every check closed with a pass, 1 on a failure and 2 when anything is open, skipped, manual or a dry run. Without `-Release` it is a diagnostic run that exits 0 with open items.
+
+The switch itself is rehearsed in a guest and decided per configuration; the steps will be published here once those gates pass. Builds are not code-signed yet, so SmartScreen warns on fresh PCs.
 
 ## Known hashes
 

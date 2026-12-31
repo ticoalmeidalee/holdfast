@@ -51,6 +51,11 @@
 .PARAMETER SkipUninstall
     Skip the destructive Stage 2 Uninstall step in live mode.
 
+.PARAMETER Release
+    Release-gate mode. Exit 0 only when every checklist item closed with a pass, 1 when any
+    check failed, and 2 when anything is open, skipped, manual, missing or a dry run. Without
+    -Release, open items still exit 0 so diagnostic runs keep working.
+
 .PARAMETER AllowHost
     Override the guest-VM safety guard when elevated. Use with extreme caution; disposable
     guest VMs with checkpoints are strongly recommended.
@@ -76,7 +81,8 @@ param(
     [string]$VpnConfig = '',
     [string]$DriverPackageDir = '',
     [switch]$SkipUninstall,
-    [switch]$AllowHost
+    [switch]$AllowHost,
+    [switch]$Release
 )
 
 Set-StrictMode -Version Latest
@@ -893,6 +899,15 @@ function Add-ManualAction {
         ItemId      = $ItemId
         Instruction = $Instruction
     })
+}
+
+# Exit code for a finished run. Kept pure so tools/test-readiness.ps1 can test it.
+function Get-ReadinessExitCode {
+    param([int]$Failed, [int]$Open, [bool]$IsDryRun, [bool]$IsRelease)
+    if ($Failed -gt 0) { return 1 }
+    if (-not $IsRelease) { return 0 }
+    if ($IsDryRun -or $Open -gt 0) { return 2 }
+    return 0
 }
 
 function Get-RollupSummary {
@@ -2803,7 +2818,9 @@ if ($script:EffectiveDryRun) {
     $wouldLog = if (-not [string]::IsNullOrWhiteSpace($LogPath)) { $LogPath } else { Join-Path $env:TEMP ('holdfast-verify-guest-{0}.log' -f $script:RunId) }
     Write-Output ''
     Write-Output ('DryRun complete. Nothing was changed and no files/locks were written (live mode would write atomic log to: {0}).' -f $wouldLog)
-    exit 0
+    $code = Get-ReadinessExitCode -Failed 0 -Open 0 -IsDryRun $true -IsRelease ([bool]$Release)
+    if ($code -ne 0) { Write-Output ('Release mode: a dry run never certifies a release. Exit code: {0}' -f $code) }
+    exit $code
 }
 
 # ---------------------------------------------------------------------------
@@ -2876,17 +2893,14 @@ if ($script:ManualActions.Count -gt 0) {
 }
 
 $totalFails = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
-if ($totalFails -gt 0) {
-    Write-Output ''
-    Write-Output ('Finished with {0} failed check(s). Exit code: 1' -f $totalFails)
-    exit 1
-}
 $totalOpen = @($rollupRows | Where-Object { $_.Box -ne '[x]' }).Count
-if ($totalOpen -gt 0) {
-    Write-Output ''
-    Write-Output ('Finished with 0 automated failures; {0} checklist item(s) remain OPEN (manual/skipped parts). Exit code: 0' -f $totalOpen)
+$code = Get-ReadinessExitCode -Failed $totalFails -Open $totalOpen -IsDryRun $script:EffectiveDryRun -IsRelease ([bool]$Release)
+Write-Output ''
+if ($totalFails -gt 0) {
+    Write-Output ('Finished with {0} failed check(s). Exit code: {1}' -f $totalFails, $code)
+} elseif ($totalOpen -gt 0) {
+    Write-Output ('Finished with 0 automated failures; {0} checklist item(s) remain OPEN (manual/skipped parts). Exit code: {1}{2}' -f $totalOpen, $code, $(if ($Release) { ' (release gate not met)' } else { ' (diagnostic run; use -Release for the release gate)' }))
 } else {
-    Write-Output ''
-    Write-Output 'All checks passed and closed. Exit code: 0'
+    Write-Output ('All checks passed and closed. Exit code: {0}' -f $code)
 }
-exit 0
+exit $code
