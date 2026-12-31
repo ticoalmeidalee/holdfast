@@ -53,9 +53,9 @@ Start tasks 1 and 2 immediately. Begin external applications in parallel with en
 
 ### 1. Make readiness verifiable
 
-- [ ] Add `tools/test-readiness.ps1` covering all passed, skipped, manual, missing, dry-run and failed reports. Verify that today's open-result path can return success.
+- [x] Add `tools/test-readiness.ps1` covering all passed, skipped, manual, missing, dry-run and failed reports. Verify that today's open-result path can return success.
 - [ ] Add a strict release mode to `tools/verify-guest.ps1`. Return 1 for failures, 2 for open or missing evidence and 0 only for a complete pass. Preserve ordinary diagnostic use. Bind signed-off manual results to the tested build.
-- [ ] Replace the premature uninstall sequence in [README.md](../../../README.md#replacing-your-primary-antivirus) with the current companion-only guidance. Create `docs/release/readiness.md` with an owner and evidence link for every gate. Verify dry runs never certify a release.
+- [x] Replace the premature uninstall sequence in [README.md](../../../README.md#replacing-your-primary-antivirus) with the current companion-only guidance. Create `docs/release/readiness.md` with an owner and evidence link for every gate. Verify dry runs never certify a release.
 
 ### 2. Start the Windows trust and distribution work
 
@@ -103,7 +103,7 @@ Start tasks 1 and 2 immediately. Begin external applications in parallel with en
 
 ### 9. Freeze the feature inventory and close Windows gaps
 
-- [ ] Create `docs/release/ultimate-matrix.md` from the [Canadian Ultimate Family listing](https://www.bitdefender.com/en-ca/consumer/ultimate-security), installed product walkthrough and regional terms. Record each outcome, platform, default, limit, cost, Holdfast equivalent and test. Refresh before each comparison. Count missing and unknown rows in the denominator.
+- [x] Create `docs/release/ultimate-matrix.md` from the [Canadian Ultimate Family listing](https://www.bitdefender.com/en-ca/consumer/ultimate-security), installed product walkthrough and regional terms. Record each outcome, platform, default, limit, cost, Holdfast equivalent and test. Refresh before each comparison. Count missing and unknown rows in the denominator.
 - [ ] Implement and independently test interactive application firewall decisions, webcam and microphone visibility, vulnerability and Wi-Fi assessments, secure banking isolation, privacy controls and reversible optimization. Verify genuine permissions, unsupported devices, safe reversal and accurate scope for each.
 
 ### 10. Protect browsing and communications

@@ -1,7 +1,7 @@
 # Holdfast
 
 ## Current State
-The scanner and per-user guard work in isolated Windows 10 tests. Stage 2 is built, with elevated integration and recovery checks open in PLAN.md. Keep the primary antivirus active.
+The scanner and per-user guard work in isolated Windows 10 tests. Stage 2 is built, with elevated integration and recovery checks open in PLAN.md. Keep the primary antivirus active. Release gates live in `docs/release/readiness.md` (Decision A) and `docs/release/ultimate-matrix.md` (Decision B); `verify-guest.ps1 -Release` exits 0 only on a complete pass. Next unblocked work needs a decision: update-signing key custody (Task 4) or Task 9 features (webcam/mic visibility, vulnerability scan).
 - The CLI, desktop results and Activity use one scan summary. Findings take priority (exit 1), incomplete scans without findings return 2. A valid malware rule pack is required for a clean result. Built-in marker checks still work without one.
 - The isolated debug guard caught a harmless marker, preserved an ordinary file and accepted the restored marker. A marker alone does not demonstrate detection quality.
 - Detection & guard: YARA-X, optional ClamAV, hash lists, process/script monitor, ransomware canaries + shadow-copy wipe blocking.
