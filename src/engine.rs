@@ -117,6 +117,21 @@ pub fn lists_readable() -> bool {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn with_test_hashes(samples: &[&str]) -> Self {
+        Self {
+            domains: Default::default(),
+            rules: compile("").0,
+            bad: samples.iter().map(|s| Sha256::digest(s.as_bytes()).into()).collect(),
+            allowed: HashSet::new(),
+            rule_count: 0,
+            rules_loaded: true,
+            lists_loaded: true,
+            use_clam: false,
+            version: 1,
+        }
+    }
+
     pub fn load() -> Self {
         let version = definitions_version();
         let rules = std::fs::read(rules_path()).ok().and_then(|b| Rules::deserialize(b).ok())

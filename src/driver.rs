@@ -728,7 +728,7 @@ mod tests {
         let map = |path| map_nt_path(path, &volumes);
         assert_eq!(map(r"\Device\HarddiskVolume3\Users\ann\drop.exe").as_deref(), Some(r"C:\Users\ann\drop.exe"));
         assert_eq!(map(r"\device\harddiskvolume1\a.exe").as_deref(), Some(r"D:\a.exe"));
-        for other in [r"\Device\HarddiskVolume10\a.exe", r"\Device\HarddiskVolume1", r"\Device\Mup\server\a.exe", "", "é"] {
+        for other in [r"\Device\HarddiskVolume10\a.exe", r"\Device\HarddiskVolume1", r"\Device\Mup\server\a.exe", "", "Ã©"] {
             assert_eq!(map(other), None, "{other}");
         }
     }
@@ -887,26 +887,27 @@ mod tests {
         static REPORTS: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("holdfast-driver-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let threat = threat();
+        // A live guard can quarantine real test markers before the pipe client opens them.
+        let threat = SAMPLE;
+        let changed = "driver fixture changed";
+        let engine = Engine::with_test_hashes(&[threat, changed]);
         let clean = "c".repeat(threat.len());
         let write = |name: &str, text: &str| {
             let path = root.join(name);
             std::fs::write(&path, text).unwrap();
             path
         };
-        let (bad, script) = (write("bad.exe", &threat), write("bad.ps1", &threat));
+        let (bad, script) = (write("bad.exe", threat), write("bad.ps1", threat));
         let good = write("good.exe", &clean);
         // Without its last dot, this name leads to a harmless file.
         write("dot.exe", &clean);
-        std::fs::write(format!(r"\\?\{}\dot.exe.", root.display()), &threat).unwrap();
+        std::fs::write(format!(r"\\?\{}\dot.exe.", root.display()), threat).unwrap();
 
         let nt = |path: &Path| {
             let path = path.to_str().unwrap();
             let (device, drive) = volumes().into_iter().find(|(_, drive)| path.starts_with(drive.as_str())).unwrap();
             format!("{device}{}", &path[drive.len()..])
         };
-        let mut engine = Engine::load();
-        engine.use_clam = false;
         let content = Content::new(engine, |_| { REPORTS.fetch_add(1, Relaxed); }, None);
         let (port, mut kernel) = open_pipe("content");
         let client = std::thread::spawn(move || {
@@ -940,12 +941,12 @@ mod tests {
         assert_eq!(before.last_write_time(), bad.metadata().unwrap().last_write_time());
         assert_eq!(run(&nt(&bad), FLAG_EXECUTE), VERDICT_ALLOW, "no longer a threat");
         // A changed file is a new one.
-        std::fs::write(&good, format!("{threat} changed")).unwrap();
+        std::fs::write(&good, changed).unwrap();
         assert_eq!(run(&nt(&good), FLAG_EXECUTE), VERDICT_BLOCK);
 
         // A locked file cannot be checked. That allows it, and is not remembered.
         use std::os::windows::fs::OpenOptionsExt;
-        let locked = write("locked.exe", &threat);
+        let locked = write("locked.exe", threat);
         let lock = std::fs::File::options().read(true).share_mode(0).open(&locked).unwrap();
         assert_eq!(run(&nt(&locked), FLAG_EXECUTE), VERDICT_ALLOW);
         drop(lock);
@@ -989,17 +990,10 @@ mod tests {
         root
     }
 
-    /// An active scanner can take the marker file out of the test folder; put it back so the test can continue.
-    fn ensure_file(path: &Path, content: &str) {
-        if !path.exists() {
-            std::fs::write(path, content).unwrap();
-        }
-    }
+    const SAMPLE: &str = "driver fixture";
 
-    /// As after a start of the service. The version is fixed because another test moves the data folder meanwhile.
     fn start(file: &Path, report: fn(&Finding)) -> Arc<Content> {
-        let mut engine = Engine::load();
-        (engine.use_clam, engine.rules_loaded, engine.version) = (false, true, 1);
+        let engine = Engine::with_test_hashes(&[SAMPLE]);
         Content::new(engine, report, Some(file.into()))
     }
 
@@ -1022,18 +1016,13 @@ mod tests {
         }
     }
 
-    /// The process id makes the hash new, in case this PC trusts the plain test file.
-    fn threat() -> String {
-        format!("{} {}", crate::engine::test_file_content(), std::process::id())
-    }
-
     #[test]
     fn results_survive_a_restart() {
         static REPORTS: AtomicUsize = AtomicUsize::new(0);
         let count: fn(&Finding) = |_| { REPORTS.fetch_add(1, Relaxed); };
         let root = temp_folder("restart");
         let (file, bad, good) = (root.join("cache.json"), root.join("bad.exe"), root.join("good.exe"));
-        std::fs::write(&bad, threat()).unwrap();
+        std::fs::write(&bad, SAMPLE).unwrap();
         std::fs::write(&good, "clean").unwrap();
 
         let first = start(&file, count);
@@ -1070,14 +1059,16 @@ mod tests {
         let root = temp_folder("rewrite");
         let path = root.join("app.exe");
         // Larger than both fingerprinted ends together.
-        std::fs::write(&path, vec![b'c'; 20_000]).unwrap();
-        let content = start(&root.join("cache.json"), |_| {});
+        let clean = "c".repeat(20_000);
+        let changed = format!("{SAMPLE}{}", &clean[SAMPLE.len()..]);
+        std::fs::write(&path, clean).unwrap();
+        let content = Content::new(Engine::with_test_hashes(&[&changed]), |_| {}, Some(root.join("cache.json")));
         assert!(!blocks(&content, &path));
         kept(&content, 1);
 
         let before = path.metadata().unwrap();
         let mut file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.write_all(threat().as_bytes()).unwrap();
+        file.write_all(SAMPLE.as_bytes()).unwrap();
         file.set_modified(before.modified().unwrap()).unwrap();
         drop(file);
         let after = path.metadata().unwrap();
@@ -1107,7 +1098,7 @@ mod tests {
     fn a_damaged_or_unwritable_cache_file_costs_only_the_saved_results() {
         let root = temp_folder("damaged");
         let (file, bad) = (root.join("cache.json"), root.join("bad.exe"));
-        std::fs::write(&bad, threat()).unwrap();
+        std::fs::write(&bad, SAMPLE).unwrap();
         let whole = format!(r#"["{}",[[7,true],[8,false]]]"#, env!("CARGO_PKG_VERSION"));
         std::fs::write(&file, &whole).unwrap();
         assert_eq!(kept(&start(&file, |_| {}), 2), [(7, true), (8, false)]);
@@ -1116,7 +1107,6 @@ mod tests {
             std::fs::write(&file, damaged).unwrap();
             let content = start(&file, |_| {});
             kept(&content, 0);
-            ensure_file(&bad, &threat());
             assert!(blocks(&content, &bad));
             let checked = kept(&content, 1);
             content.save();
@@ -1127,11 +1117,9 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         let content = start(&file, |_| {});
-        ensure_file(&bad, &threat());
         assert!(blocks(&content, &bad));
         let checked = kept(&content, 1);
         content.save();
-        ensure_file(&bad, &threat());
         assert!(blocks(&content, &bad), "still works from memory");
         std::fs::remove_dir(&file).unwrap();
         content.save();
