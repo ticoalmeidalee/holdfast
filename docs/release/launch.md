@@ -15,8 +15,8 @@ Engineering:
 - [ ] Run `tools/verify-guest.ps1 -Release` in a disposable Windows 10 22H2 VM and a Windows 11 VM (Hyper-V or VirtualBox, with checkpoints). Fix failures until each one exits 0, or record why an item is out of scope for the preview.
 - [ ] Prove live alert delivery: install the service in the VM, trigger a harmless marker, and confirm the pop-up reaches a signed-in standard user. Run `holdfast test-alert` too.
 - [ ] Build a simple installer (per-user app, optional service step, clean uninstall) and test install, upgrade and uninstall in the VM.
-- [ ] Add quiet hours, a tray icon and an alert history view, the gaps left from Task 3.
-- [ ] Add webcam and microphone access visibility and an outdated-apps scan (Task 9). These are the cheapest visible Ultimate features.
+- [x] Quiet hours, full-screen hold, a 1-hour pause and a tray icon (Task 3). Alert history is the Activity page.
+- [x] Add webcam and microphone access visibility and an outdated-apps scan (Task 9). These are the cheapest visible Ultimate features.
 - [ ] Publish a GitHub release with the unsigned binaries, `SHA256SUMS.txt`, release notes and a clear "companion, not a replacement" statement.
 
 Owner decisions:

@@ -215,6 +215,8 @@ pub fn run_as(service: bool) -> Result<(), String> {
     if !service {
         let stop = dns_stop.clone();
         std::thread::spawn(move || notifications::follow_service(&stop));
+        let stop = dns_stop.clone();
+        std::thread::spawn(move || crate::tray::run(stop));
     }
     let dns_flag = dns_stop.clone();
     let shared = engine.clone();

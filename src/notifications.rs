@@ -47,9 +47,73 @@ alerts! {
     Test = 16, "Test alert", "Holdfast alerts reach this desktop. Nothing needs doing.";
 }
 
+impl Alert {
+    /// Alerts that need the user to act now. Quiet time never holds these back.
+    fn urgent(self) -> bool {
+        use Alert::*;
+        matches!(self, TrustListUnreadable | NotRemoved | RansomUnknown | RansomRunning | WipeRunning | ScriptRunning | Test)
+    }
+}
+
+/// When this account wants alerts held back. Held alerts still go to Activity.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Quiet {
+    /// Unix seconds until which alerts are paused.
+    pub paused_until: u64,
+    /// Local hours, from and to, during which alerts are held every day. May wrap past midnight.
+    pub hours: Option<(u8, u8)>,
+    /// Hold alerts while a game, video or presentation is full screen.
+    pub when_busy: bool,
+}
+
+impl Default for Quiet {
+    fn default() -> Self {
+        Quiet { paused_until: 0, hours: None, when_busy: true }
+    }
+}
+
+fn quiet_path() -> PathBuf {
+    store::data_dir().join("alert-settings.json")
+}
+
+pub fn quiet() -> Quiet {
+    fs::read(quiet_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn set_quiet(q: &Quiet) -> io::Result<()> {
+    store::write_atomic(&quiet_path(), &serde_json::to_vec(q)?)
+}
+
+fn held(alert: Alert, q: &Quiet, hour: u8, now: u64, busy: bool) -> bool {
+    let in_hours = q.hours.is_some_and(|(from, to)| if from <= to { (from..to).contains(&hour) } else { hour >= from || hour < to });
+    !alert.urgent() && (q.paused_until > now || in_hours || (q.when_busy && busy))
+}
+
+fn local_hour() -> u8 {
+    // SAFETY: fills the structure it is given.
+    unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t.wHour as u8
+    }
+}
+
+/// Full-screen games, videos and presentations, as Windows itself judges them for its own notifications.
+fn screen_busy() -> bool {
+    use windows_sys::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    let mut state = 0;
+    // SAFETY: writes one value.
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) }
+}
+
 /// Shows the alert, or records it for the signed-in user's guard when running as the service.
 pub fn notify(alert: Alert) {
     if cfg!(test) {
+        return;
+    }
+    if !AS_SERVICE.load(Relaxed) && held(alert, &quiet(), local_hour(), store::now(), screen_busy()) {
+        store::log_event("info", format!("Alert held during quiet time: {}", alert.text().0));
         return;
     }
     let result = if AS_SERVICE.load(Relaxed) { record(alert).map_err(|e| e.to_string()) } else { show(alert) };
@@ -243,6 +307,25 @@ mod tests {
         assert_eq!(seqs, [(1, Alert::Quarantined), (2, Alert::NotRemoved)]);
         drop(held);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_time_holds_routine_alerts_but_never_urgent_ones() {
+        let off = Quiet { when_busy: false, ..Quiet::default() };
+        assert!(!held(Alert::Quarantined, &off, 12, 100, true));
+        let busy = Quiet::default();
+        assert!(held(Alert::Quarantined, &busy, 12, 100, true), "full-screen game");
+        assert!(!held(Alert::RansomRunning, &busy, 12, 100, true), "urgent");
+        let paused = Quiet { paused_until: 200, ..off.clone() };
+        assert!(held(Alert::SiteBlocked, &paused, 12, 100, false));
+        assert!(!held(Alert::SiteBlocked, &paused, 12, 300, false), "pause over");
+        let night = Quiet { hours: Some((22, 7)), ..off.clone() };
+        assert!(held(Alert::SiteBlocked, &night, 23, 0, false) && held(Alert::SiteBlocked, &night, 3, 0, false));
+        assert!(!held(Alert::SiteBlocked, &night, 7, 0, false) && !held(Alert::SiteBlocked, &night, 21, 0, false));
+        let day = Quiet { hours: Some((9, 17)), ..off };
+        assert!(held(Alert::SiteBlocked, &day, 9, 0, false) && !held(Alert::SiteBlocked, &day, 17, 0, false));
+        assert!(!held(Alert::Test, &day, 10, 0, false), "a test must always show");
+        assert_eq!(serde_json::from_str::<Quiet>("{}").unwrap(), Quiet::default(), "old or empty settings keep the defaults");
     }
 
     #[test]

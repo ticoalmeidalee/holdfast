@@ -14,6 +14,7 @@ mod rollback;
 mod scan;
 mod service;
 mod store;
+mod tray;
 mod ui;
 mod update;
 mod vault;

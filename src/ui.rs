@@ -1,7 +1,7 @@
 //! The app window. Slow work runs on threads and hands results back through `Shared`.
 use crate::engine::{Engine, Finding, Level};
 use crate::scan::Progress;
-use crate::{amsi, clam, driver, engine, firewall, guard, optimize, privacy, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
+use crate::{amsi, clam, driver, engine, firewall, guard, notifications, optimize, privacy, quarantine, rollback, scan, service, store, update, vault, vpn, web, win};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -2513,6 +2513,40 @@ impl App {
     }
 
     fn activity(&mut self, ui: &mut Ui) {
+        // Read fresh each time: the tray menu changes the pause too. The file is a few bytes.
+        let saved = notifications::quiet();
+        let mut q = saved.clone();
+        card(ui, |ui| {
+            ui.label(RichText::new("Alerts").size(18.0).strong());
+            ui.label(RichText::new("Held alerts still appear below. Alerts that need you to act now, such as ransomware still running, always show.").color(SOFT));
+            ui.checkbox(&mut q.when_busy, "Hold alerts while a game, video or presentation is full screen");
+            let mut nightly = q.hours.is_some();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut nightly, "Quiet hours from");
+                let (mut from, mut to) = q.hours.unwrap_or((22, 7));
+                ui.add_enabled(nightly, egui::DragValue::new(&mut from).range(0..=23).suffix(":00"));
+                ui.label("to");
+                ui.add_enabled(nightly, egui::DragValue::new(&mut to).range(0..=23).suffix(":00"));
+                q.hours = nightly.then_some((from, to));
+            });
+            let paused = q.paused_until > store::now();
+            if paused {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Alerts paused for {} more min", (q.paused_until - store::now()).div_ceil(60))).color(WARN));
+                    if ui.button("Resume alerts").clicked() {
+                        q.paused_until = 0;
+                    }
+                });
+            } else if ui.button("Pause alerts for 1 hour").clicked() {
+                q.paused_until = store::now() + 3600;
+            }
+        });
+        if q != saved {
+            match notifications::set_quiet(&q) {
+                Ok(()) => {}
+                Err(e) => *self.shared.message.lock().unwrap() = Some((MessageLevel::Error, format!("Alert settings could not be saved: {e}"))),
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             for (f, label) in [
                 (ActivityFilter::All, "All"),

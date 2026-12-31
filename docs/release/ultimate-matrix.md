@@ -31,7 +31,7 @@ Coverage today: 0 of 30 rows pass.
 | 21 | Unlimited VPN service | all | user-supplied WireGuard (`vpn.rs`) | partial | Managed servers cost money, Task 11 |
 | 22 | Identity and dark web monitoring | all | none | missing | Licensed breach source, Task 11 |
 | 23 | System optimizer | Win | `optimize.rs` | built | Live `optimize clean` and startup toggles |
-| 24 | Desktop notifications | Win, Mac | `notifications.rs` | built | Live service relay; quiet and gaming modes |
+| 24 | Desktop notifications | Win, Mac | `notifications.rs`, tray icon (`tray.rs`), quiet hours, full-screen hold, 1-hour pause | built | Live relay from the installed service |
 | 25 | Boot-time protection (ELAM) | Win | none | missing | EV certificate, MVI membership |
 | 26 | Anti-tamper protection | Win | SYSTEM service only | partial | PPL needs ELAM signing |
 | 27 | Central device management | all | none | missing | Task 12 |
