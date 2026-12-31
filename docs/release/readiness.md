@@ -20,7 +20,7 @@ Roadmap and task numbers: [replacement plan](../superpowers/plans/2026-12-31-hol
 | 5 | Cache identity: no stale verdict for a same-size, same-time rewrite (NTFS) | pass | `scan::tests::content_key_changes_for_any_rewrite_with_the_same_size_and_times` | FAT/USB drives keep the 4 KiB-ends fallback |
 | 5 | Loaded-driver first-open decisions on each Windows branch | open | | Kernel-debugging guest with a test-signed driver |
 | 6 | Detection and false-positive rates on a representative set | open | | Independent lab or curated sample corpus |
-| 7 | Windows CI, reproducible build, security policy | open | | |
+| 7 | Windows CI with unsigned artifacts and checksums, security policy | built | `.github/workflows/windows.yml`, `SECURITY.md` | First green CI run after push; second builder reproducing the artifacts; dependency inventory and feed license review |
 | 7 | Independent security review, 30-day pilot per configuration | open | | Reviewer, pilot machines |
 | 8 | Switch and rollback rehearsed in a guest | open | | All gates above |
 

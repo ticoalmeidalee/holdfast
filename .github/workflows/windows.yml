@@ -1,0 +1,35 @@
+name: Windows build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Release-gate exit codes
+        shell: powershell
+        run: .\tools\test-readiness.ps1
+      - name: Build release (unsigned)
+        run: cargo build --release --workspace --locked
+      - name: Checksums
+        shell: powershell
+        run: |
+          Get-FileHash target\release\holdfast.exe, target\release\holdfast_amsi.dll -Algorithm SHA256 |
+            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
+            Set-Content -Encoding ascii target\release\SHA256SUMS.txt
+          Get-Content target\release\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: holdfast-windows-unsigned
+          path: |
+            target/release/holdfast.exe
+            target/release/holdfast_amsi.dll
+            target/release/SHA256SUMS.txt
