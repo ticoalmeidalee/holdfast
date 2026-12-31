@@ -49,7 +49,7 @@ fn refresh_domains() -> Result<(), String> {
     store::write_atomic(&crate::web::path(), combined.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn download(url: &str, limit: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn download(url: &str, limit: &str) -> Result<Vec<u8>, String> {
     let out = win::hidden(win::system32("curl.exe"))
         .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "120"])
         .args(["--max-filesize", limit, url])

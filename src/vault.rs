@@ -83,7 +83,7 @@ pub struct VaultData {
 }
 
 /// Bytes that are overwritten before their memory is given back.
-struct Secret(Vec<u8>);
+pub(crate) struct Secret(pub(crate) Vec<u8>);
 
 impl Drop for Secret {
     fn drop(&mut self) {
@@ -92,7 +92,7 @@ impl Drop for Secret {
 }
 
 impl Secret {
-    fn text(&self) -> Result<&str, String> {
+    pub(crate) fn text(&self) -> Result<&str, String> {
         std::str::from_utf8(&self.0).map_err(|_| "that is not valid text".into())
     }
 }
@@ -544,6 +544,33 @@ fn at_keyboard() -> bool {
         || handle == INVALID_HANDLE_VALUE
         || input.is_terminal()
         || pipe_name(handle).is_some_and(|name| is_mintty_pty_name(&name))
+}
+
+/// A small secret sealed under a passphrase, in the vault's own format but marked with `magic`. Holds the release
+/// signing key, so it gets the same key stretching and authenticated encryption as the vault.
+pub(crate) fn seal_small(magic: &[u8; 8], master: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    let (salt, nonce) = (random::<SALT>()?, random::<NONCE>()?);
+    let mut file = [magic.as_slice(), &salt, &nonce].concat();
+    append_sealed(&mut file, &derive(master, &salt, ITERATIONS)?, plain)?;
+    Ok(file)
+}
+
+/// Reverses `seal_small`. A wrong passphrase and an altered file give the same error.
+pub(crate) fn open_small(magic: &[u8; 8], master: &str, file: &[u8]) -> Result<Secret, String> {
+    if file.len() < HEADER + TAG || &file[..MAGIC.len()] != magic {
+        return Err("that is not a Holdfast key file".into());
+    }
+    let key = derive(master, &file[MAGIC.len()..MAGIC.len() + SALT], ITERATIONS)?;
+    unseal(file, HEADER..file.len(), &key).map_err(|_| "wrong passphrase, or the key file is damaged".into())
+}
+
+pub(crate) fn random_key() -> Result<Secret, String> {
+    random_secret(KEY)
+}
+
+/// A passphrase typed at a hidden prompt, or read from standard input when that is not a keyboard.
+pub(crate) fn ask_passphrase(text: &str) -> Result<Secret, String> {
+    ask(text)
 }
 
 /// One line, typed by the user or read from whatever is piped in.

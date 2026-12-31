@@ -45,6 +45,7 @@ alerts! {
     DefinitionsStale = 14, "Detection data out of date", "Holdfast has not been able to update its detection data for over three days. Check your connection, then press Update in Holdfast.";
     ServiceStopped = 15, "System protection stopped", "Holdfast's system service stopped. Protection for your account continues, but other accounts are no longer covered. Open Holdfast to turn it back on.";
     Test = 16, "Test alert", "Holdfast alerts reach this desktop. Nothing needs doing.";
+    UpdateAvailable = 17, "Update available", "A new signed version of Holdfast is ready. Open Holdfast to install it.";
 }
 
 impl Alert {
@@ -320,7 +321,7 @@ mod tests {
         assert!(held(Alert::SiteBlocked, &day, 9, 0, false) && !held(Alert::SiteBlocked, &day, 17, 0, false));
         assert!(!held(Alert::Test, &day, 10, 0, false), "a test must always show");
         // Each alert, by whether it needs the user to act. Nothing was stopped, or protection was lost, for the urgent ones.
-        let routine = [Alert::SiteBlocked, Alert::Quarantined, Alert::RansomStopped, Alert::WipeBlocked, Alert::OpenBlocked, Alert::DefinitionsStale];
+        let routine = [Alert::SiteBlocked, Alert::Quarantined, Alert::RansomStopped, Alert::WipeBlocked, Alert::OpenBlocked, Alert::DefinitionsStale, Alert::UpdateAvailable];
         let all: Vec<Alert> = (0..=255).filter_map(Alert::from_code).collect();
         for alert in all {
             assert_eq!(alert.urgent(), !routine.contains(&alert), "{alert:?}");

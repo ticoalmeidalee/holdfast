@@ -276,7 +276,13 @@ fn keep_updated(engine: &Shared, service: bool) {
     let mut clam_error = String::new();
     let mut use_clam = false;
     let mut told_stale = false;
+    // Not at once: sign-in is busy enough. The service never updates the app; the user does, from the app.
+    let mut next_release = Instant::now() + Duration::from_secs(600);
     loop {
+        if !service && Instant::now() >= next_release {
+            crate::release::daily_check();
+            next_release = Instant::now() + Duration::from_secs(24 * 3600);
+        }
         let mut reload = false;
         if Instant::now() >= next_prune {
             if let Err(e) = prune_log(&store::data_dir()) {
