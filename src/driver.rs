@@ -552,6 +552,7 @@ fn check_content(path: String, answer: Answer) {
 /// Does not claim that the first run was stopped: the kernel may have stopped waiting before the scan ended.
 fn report_threat(f: &Finding) {
     store::log_event("warning", format!("Threat found as it was opened: {} ({}). The driver now refuses to run it", f.path.display(), f.threat));
+    crate::notifications::notify(crate::notifications::Alert::OpenBlocked);
 }
 
 /// Loads the engine, and again whenever detection data changed. `use_clam` is whether ClamAV answers now.

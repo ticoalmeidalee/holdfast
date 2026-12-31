@@ -6,6 +6,7 @@ mod driver;
 mod engine;
 mod firewall;
 mod guard;
+mod notifications;
 mod optimize;
 mod quarantine;
 mod rollback;
@@ -34,6 +35,7 @@ const HELP: &str = "Holdfast antivirus
       --fresh                   ignore results remembered from earlier scans
   holdfast quick                scan the places malware usually lands (reports only)
   holdfast update               download the latest detection rules
+  holdfast test-alert           show a harmless alert to check that pop-ups reach this desktop
   holdfast install-clamav       add the ClamAV engine
   holdfast add-hashes <file>    import SHA-256 hashes of known malware (text or CSV)
   holdfast quarantine           list quarantined files
@@ -89,6 +91,7 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "scan" | "quick" => scan_command(&args[0], rest),
         "update" => report(update::run().map(|s| println!("{s}"))),
+        "test-alert" => report(notifications::test().map(|()| println!("Alert sent. If no pop-up appeared, check Focus assist and Holdfast in Windows notification settings."))),
         "install-clamav" => report(clam::install(&|s| println!("{s}..."))),
         "guard" => {
             let result = guard::run();

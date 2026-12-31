@@ -328,6 +328,7 @@ fn uninstall_now() -> io::Result<()> {
     let exe = installed_exe()?;
     let _ = retry(|| std::fs::remove_file(&exe));
     let _ = std::fs::remove_file(kept_exe(&exe));
+    let _ = std::fs::remove_file(exe.with_file_name("alerts.log"));
     let _ = std::fs::remove_dir(exe.parent().unwrap());
     if left.is_empty() { Ok(()) } else { Err(io::Error::other(left.join("; "))) }
 }
@@ -409,6 +410,7 @@ pub fn run() -> Result<(), String> {
     // The guard watches USERPROFILE. A service has no user of its own, so it gets the folder that holds them all.
     // SAFETY: no other thread exists yet.
     unsafe { std::env::set_var("USERPROFILE", users) };
+    crate::notifications::AS_SERVICE.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut name = win::wide(NAME);
     let entry = SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) };
     let table = [entry, SERVICE_TABLE_ENTRYW::default()];

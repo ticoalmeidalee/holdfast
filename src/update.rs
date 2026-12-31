@@ -10,6 +10,12 @@ pub fn is_due() -> bool {
     due(&engine::rules_path()) || due(&crate::web::path())
 }
 
+/// Rules missing or not refreshed for over three days: worth telling the user, not just retrying.
+pub fn is_stale() -> bool {
+    let age = engine::rules_path().metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_none_or(|a| a > 3 * MAX_AGE)
+}
+
 fn due(path: &std::path::Path) -> bool {
     let age = path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
     age.is_none_or(|a| a > MAX_AGE)

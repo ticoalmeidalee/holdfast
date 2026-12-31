@@ -1,5 +1,6 @@
 //! Background protection: checks new and changed files, and every program that starts.
 use crate::engine::{self, Engine, Level, Verdict};
+use crate::notifications::{self, Alert};
 use crate::{clam, quarantine, scan, store, update, win};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -211,6 +212,10 @@ pub fn run_as(service: bool) -> Result<(), String> {
     let shared = engine.clone();
     std::thread::spawn(move || keep_updated(&shared));
     let dns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if !service {
+        let stop = dns_stop.clone();
+        std::thread::spawn(move || notifications::follow_service(&stop));
+    }
     let dns_flag = dns_stop.clone();
     let shared = engine.clone();
     std::thread::spawn(move || {
@@ -222,7 +227,7 @@ pub fn run_as(service: bool) -> Result<(), String> {
             // Only the entry on the list: the rest of the name can identify the user or what was looked at.
             |_, matched| {
                 store::log_event("blocked", format!("Web Shield blocked {matched}"));
-                notify_user("Malicious site blocked", "A site on the web blocklist was blocked. Holdfast's Activity page has the details.");
+                notifications::notify(Alert::SiteBlocked);
             },
         );
     });
@@ -250,6 +255,7 @@ fn keep_updated(engine: &Shared) {
     let mut next_prune = Instant::now();
     let mut clam_error = String::new();
     let mut use_clam = false;
+    let mut told_stale = false;
     loop {
         let mut reload = false;
         if Instant::now() >= next_prune {
@@ -277,6 +283,12 @@ fn keep_updated(engine: &Shared) {
                 Ok(s) => store::log_event("info", s),
                 Err(e) => store::log_event("warning", format!("Update failed, will retry in an hour: {e}")),
             }
+            // Once per stretch of failures, so an offline PC is not nagged every hour.
+            let stale = update::is_stale();
+            if stale && !told_stale {
+                notifications::notify(Alert::DefinitionsStale);
+            }
+            told_stale = stale;
         }
         if reload || current(engine).version != engine::definitions_version() ^ use_clam as u64 {
             let new = Arc::new(Engine::load());
@@ -336,7 +348,7 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
     // The user may have trusted this very file, so it is neither stopped nor moved.
     if let Err(e) = trusted {
         store::log_event("warning", format!("Threat NOT removed: {path} ({}): the list of files you trust could not be read: {e}", f.threat));
-        notify_user("Threat found but not removed", "Holdfast could not read the list of files you trust, so it left a threat in place. Holdfast's Activity page shows where.");
+        notifications::notify(Alert::TrustListUnreadable);
         return None;
     }
     let running = process.is_some_and(|p| p.path().as_ref() == Some(&f.path));
@@ -353,25 +365,16 @@ fn respond(file: &Path, verdict: Verdict, process: Option<&win::Process>) -> Opt
     match result {
         Ok(()) => {
             store::log_event("blocked", format!("Quarantined {path} ({})", f.threat));
-            notify_user("Threat blocked", "A file was moved to quarantine. Holdfast's Activity page has the details.");
+            notifications::notify(Alert::Quarantined);
         }
         // Still being written: the caller tries again.
         Err(e) if process.is_none() && e.raw_os_error() == Some(SHARING_VIOLATION) => return Some(e),
         Err(e) => {
             store::log_event("warning", format!("Threat NOT removed: {path} ({}): {e}", f.threat));
-            notify_user("Threat found but not removed", "A threat is still on this PC. Holdfast's Activity page shows where.");
+            notifications::notify(Alert::NotRemoved);
         }
     }
     None
-}
-
-/// Windows keeps notifications in its history, so they hold fixed text only: `'static` keeps names and paths out.
-fn notify_user(title: &'static str, text: &'static str) {
-    if cfg!(test) {
-        return;
-    }
-    use tauri_winrt_notification::Toast;
-    let _ = Toast::new(Toast::POWERSHELL_APP_ID).title(&format!("Holdfast: {title}")).text1(text).show();
 }
 
 struct Pending {
@@ -487,7 +490,7 @@ fn stop_ransomware(canary: &Path) {
         names.dedup();
         let names = if names.is_empty() { "none".into() } else { names.join(", ") };
         store::log_event("warning", format!("{changed}. Nothing was stopped: no single program fits (candidates: {names})"));
-        notify_user("Possible ransomware", "A decoy file was changed. Holdfast could not tell which program did it. Disconnect from the network and check your files.");
+        notifications::notify(Alert::RansomUnknown);
         return;
     };
     let guess = format!("{} (best guess: the only unsigned program started in the last 10 minutes)", brief(path));
@@ -496,10 +499,10 @@ fn stop_ransomware(canary: &Path) {
     crate::firewall::block(path);
     if failed == 0 {
         store::log_event("blocked", format!("{changed}. Stopped {guess}"));
-        notify_user("Possible ransomware stopped", "A decoy file was changed. Holdfast stopped the program that most likely did it. Check your files. Holdfast's Activity page has the details.");
+        notifications::notify(Alert::RansomStopped);
     } else {
         store::log_event("warning", format!("{changed}. Could not stop {guess}"));
-        notify_user("Possible ransomware still running", "A decoy file was changed. Holdfast could not stop the program that most likely did it. Disconnect from the network. Holdfast's Activity page has the details.");
+        notifications::notify(Alert::RansomRunning);
     }
 }
 
@@ -616,10 +619,10 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
     {
         if process.kill() {
             store::log_event("blocked", format!("Blocked ransomware rollback wipe: {why}"));
-            notify_user("Ransomware wipe blocked", "Holdfast stopped a program that tried to disable file recovery. Its Activity page has the details.");
+            notifications::notify(Alert::WipeBlocked);
         } else {
             store::log_event("warning", format!("Possible ransomware rollback wipe (could not stop): {why}"));
-            notify_user("File recovery under attack", "Holdfast could not stop a program that tried to disable file recovery. Disconnect from the network and check your PC.");
+            notifications::notify(Alert::WipeRunning);
         }
         return;
     }
@@ -632,7 +635,7 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
         if let Some(domain) = engine.domains.find(command).or_else(|| engine.domains.find(decoded.as_deref()?)) {
             let program = brief(&program);
             store::log_event("warning", format!("{program} started with a URL on the web blocklist ({domain}). Nothing was stopped."));
-            notify_user("Suspicious URL", "A program was started with an address on the web blocklist. Nothing was stopped. Holdfast's Activity page has the details.");
+            notifications::notify(Alert::SuspiciousUrl);
         }
     }
     let Some(host) = host else { return };
@@ -651,7 +654,7 @@ fn check_script(engine: &Engine, process: &win::Process, command: &str, memory: 
         if malicious {
             let path = brief(&path);
             store::log_event("warning", format!("{host} was started with {path} and was not stopped. It may still be running it."));
-            notify_user("Check a running script", "A malicious script may still be running. Holdfast's Activity page has the details.");
+            notifications::notify(Alert::ScriptRunning);
         }
     }
     if may_stop(&program) {
@@ -679,7 +682,7 @@ fn report_fileless(host: &str, command: &str, memory: &Memory) {
     let kind = if why == [script::ENCODED] { "info" } else { "warning" };
     store::log_event(kind, text);
     if kind == "warning" {
-        notify_user("Suspicious script", "A script was started in a way attacks often use. If you did not start one, disconnect from the network and run a scan. Holdfast's Activity page has the details.");
+        notifications::notify(Alert::SuspiciousScript);
     }
 }
 
