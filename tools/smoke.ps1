@@ -34,3 +34,4 @@ try {
 }
 if ($failures) { Write-Output "$failures failure(s)"; exit 1 }
 Write-Output 'holdfast works on this machine'
+exit 0  # GitHub would otherwise report the last scan's exit code, which is 1 on purpose
