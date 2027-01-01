@@ -16,7 +16,7 @@ Roadmap and task numbers: [replacement plan](../superpowers/plans/2026-12-31-hol
 | 2 | Signed app, service, AMSI provider, installer and driver | open | | Code-signing certificate, EV certificate, WHQL |
 | 2 | Minifilter altitude, ELAM, protected (PPL) service | open | | Company identity, Microsoft altitude assignment, MVI membership |
 | 3 | Branded alerts (`Holdfast.Security`), delivery errors logged, service alerts relayed to the signed-in user's guard | built | `notifications::tests`, `holdfast test-alert` on Windows 10 22H2 | Live relay from the installed service; quiet hours, gaming mode, tray icon, alert history page |
-| 4 | Signed app updates: Ed25519-signed manifest, newer-only, per-file SHA-256, staged hand-over | built | `release::tests`, `docs/release/publishing.md` | Real key on E: not yet made; first signed release; service self-update; definition feeds are not signed by us |
+| 4 | Signed app updates: Ed25519-signed manifest, newer-only, per-file SHA-256, staged hand-over | built | `release::tests`, `docs/release/publishing.md` | First signed release; service self-update; definition feeds are not signed by us |
 | 5 | Cache identity: no stale verdict for a same-size, same-time rewrite (NTFS) | pass | `scan::tests::content_key_changes_for_any_rewrite_with_the_same_size_and_times` | FAT/USB drives keep the 4 KiB-ends fallback |
 | 5 | Loaded-driver first-open decisions on each Windows branch | open | | Kernel-debugging guest with a test-signed driver |
 | 6 | Detection and false-positive rates on a representative set | open | | Independent lab or curated sample corpus |

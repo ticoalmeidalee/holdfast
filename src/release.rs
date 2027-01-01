@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// The maintainer's public key. All zeros until the key is made, which turns app updates off.
-static RELEASE_KEY: [u8; 32] = [0; 32];
+/// The maintainer's public key, made 2026-12-31. All zeros would turn app updates off.
+static RELEASE_KEY: [u8; 32] = [
+    0x86, 0x8a, 0x34, 0xbf, 0x83, 0x93, 0x36, 0x17, 0xd7, 0x10, 0x7a, 0x30, 0x98, 0xf2, 0x8d, 0xb3,
+    0x30, 0xd9, 0xa3, 0x86, 0x19, 0x7d, 0xe7, 0x16, 0xa2, 0x58, 0x5c, 0xd3, 0xd0, 0xbd, 0x1e, 0xaf,
+];
 /// Also found in the program's bytes, so that signing can check a build without running it.
 const BUILT_AS: &str = concat!("HOLDFAST-VERSION:", env!("CARGO_PKG_VERSION"), ";");
 const BASE: &str = "https://github.com/ticoalmeidalee/holdfast/releases/latest/download/";
