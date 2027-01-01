@@ -537,13 +537,18 @@ fn pipe_name(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(units))
 }
 
+/// Decided once, before the first prompt: `prompt` swaps consoles, after which standard input no longer looks like a
+/// keyboard. Asking again made every second prompt fail and skipped "Type it again" for a new vault.
 fn at_keyboard() -> bool {
-    let input = io::stdin();
-    let handle = input.as_raw_handle();
-    handle.is_null()
-        || handle == INVALID_HANDLE_VALUE
-        || input.is_terminal()
-        || pipe_name(handle).is_some_and(|name| is_mintty_pty_name(&name))
+    static KEYBOARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEYBOARD.get_or_init(|| {
+        let input = io::stdin();
+        let handle = input.as_raw_handle();
+        handle.is_null()
+            || handle == INVALID_HANDLE_VALUE
+            || input.is_terminal()
+            || pipe_name(handle).is_some_and(|name| is_mintty_pty_name(&name))
+    })
 }
 
 /// A small secret sealed under a passphrase, in the vault's own format but marked with `magic`. Holds the release
